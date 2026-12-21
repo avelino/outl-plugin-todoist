@@ -140,7 +140,7 @@
   // src/todoist/state.ts
   var emptyRemote = () => ({ projects: {}, sections: {}, tasks: {} });
   function foldSync(prev, res, doingLabel) {
-    const next = res.fullSync ? { projects: {}, sections: {}, tasks: {} } : { projects: { ...prev.projects }, sections: { ...prev.sections }, tasks: { ...prev.tasks } };
+    const next = res.fullSync ? emptyRemote() : { projects: { ...prev.projects }, sections: { ...prev.sections }, tasks: { ...prev.tasks } };
     if (res.fullSync) {
       for (const t of Object.values(prev.tasks)) if (t.fields.state === "DONE") next.tasks[t.id] = t;
     }
@@ -290,15 +290,16 @@
   }
 
   // src/apply.ts
-  async function applyPlan(ctx, token, plan, timeoutMs = 15e3) {
+  async function applyPlan(ctx, token, plan, timeoutMs) {
     const result = { failedUuids: [], tempIds: {} };
     if (plan.commands.length > 0) {
       const res = await syncWrite(ctx, token, plan.commands, timeoutMs);
       result.tempIds = res.tempIds;
-      result.failedUuids = plan.commands.filter((c) => res.status[c.uuid] !== "ok").map((c) => c.uuid);
       for (const c of plan.commands) {
         const s = res.status[c.uuid];
-        if (s !== "ok") ctx.log.warn(`todoist rejected ${c.type} ${c.uuid}: ${typeof s === "object" ? s.error : "no status"}`);
+        if (s === "ok") continue;
+        result.failedUuids.push(c.uuid);
+        ctx.log.warn(`todoist rejected ${c.type} ${c.uuid}: ${typeof s === "object" ? s.error : "no status"}`);
       }
     }
     for (const intent of plan.intents) await emit(ctx, intent, result.tempIds);
@@ -387,13 +388,15 @@
     const path = title.slice(prefix.length).split("/").map((s) => s.trim()).filter((s) => s !== "");
     return path.length > 0 ? path : null;
   }
+  function scopedPath(p, namespace) {
+    if (p.kind === "journal" || p.props?.["todoist-archived"] === "true") return null;
+    return pathUnder(namespace, p.title);
+  }
   async function readLocal(ctx, config) {
     const state = { pages: [], sections: [], tasks: [] };
     for (const p of await ctx.page.list()) {
-      if (p.kind === "journal") continue;
-      const path = pathUnder(config.namespace, p.title);
+      const path = scopedPath(p, config.namespace);
       if (!path) continue;
-      if (p.props?.["todoist-archived"] === "true") continue;
       if (config.projects.length > 0 && !config.projects.includes(path[0].toLowerCase())) continue;
       const page = {
         slug: p.slug,
@@ -460,7 +463,7 @@
         continue;
       }
       const p = pages.get(block.page);
-      if (!p || p.kind === "journal" || !pathUnder(namespace, p.title) || p.props?.["todoist-archived"] === "true") {
+      if (!p || !scopedPath(p, namespace)) {
         offScope.add(entry.blockId);
       }
     }
@@ -624,12 +627,8 @@
   function renameProject(c, p, page, path) {
     const names = c.plan.projectNames;
     const remoteName = path[path.length - 1];
-    if (p.isInbox) {
-      names[p.id] = remoteName;
-      return;
-    }
     const localName = page.path[page.path.length - 1] ?? remoteName;
-    if (eq(localName, remoteName)) {
+    if (p.isInbox || eq(localName, remoteName)) {
       names[p.id] = remoteName;
       return;
     }
@@ -855,7 +854,7 @@
     };
     for (const slug of c.newPages.keys()) pageTrees.set(slug, []);
     if (c.canPull) {
-      const fresh = unlinkedRemote(c).filter((r) => !c.links.has(r.id));
+      const fresh = unlinkedRemote(c);
       const nodes = new Map(fresh.map((r) => [r.id, remoteNode(r)]));
       for (const r of fresh) {
         const node = nodes.get(r.id);
@@ -887,8 +886,8 @@
   function localOnlyTasks(c) {
     if (!c.canPush) return;
     const doing = c.input.config.doingLabel;
-    const fresh = c.tasks.map((t, i) => ({ t, i })).filter(({ t }) => !t.todoistId && !c.idOfBlock.has(t.blockId) && c.pageProject.has(t.pageSlug)).sort((a, b) => a.t.depth - b.t.depth || a.i - b.i);
-    for (const { t } of fresh) {
+    const fresh = c.tasks.filter((t) => !t.todoistId && !c.idOfBlock.has(t.blockId) && c.pageProject.has(t.pageSlug)).sort((a, b) => a.depth - b.depth);
+    for (const t of fresh) {
       const temp = tempItem(t.blockId);
       const pl = localPlacement(c, t);
       const args = { ...contentArgs(t.fields, doing, null), project_id: pl.projectId };
@@ -908,19 +907,20 @@
   }
   function deletes(c) {
     const { snapshot, remote, missingBlocks, offScopeBlocks, config } = c.input;
-    const outl = [];
+    const real = [];
     const todoist = [];
     for (const [id, entry] of Object.entries(snapshot)) {
       const r = remote.tasks[id];
       if (!r) continue;
       if (r.isDeleted) {
-        if (c.canPull) outl.push({ id, blockId: c.links.get(id)?.blockId ?? null });
+        if (!c.canPull) continue;
+        const block = c.links.get(id);
+        if (block) real.push({ id, blockId: block.blockId });
+        else delete c.plan.snapshot[id];
       } else if (c.canPush && entry.blockId !== "" && (missingBlocks.has(entry.blockId) || offScopeBlocks.has(entry.blockId))) {
         todoist.push(id);
       }
     }
-    const real = outl.filter((o) => o.blockId !== null);
-    for (const o of outl.filter((x) => x.blockId === null)) delete c.plan.snapshot[o.id];
     if (real.length > config.deleteLimit) {
       c.plan.skippedDeletes.outl = real.length;
     } else {
@@ -957,6 +957,7 @@
   // src/sync.ts
   var FULL_SYNC_EVERY = 12;
   var MAX_PROBES = 20;
+  var SYNC_TIMEOUT_MS = 15e3;
   var NO_TOKEN = "No Todoist token. Run: outl plugin secret set run.avelino.todoist token";
   function failure(ctx, e) {
     const msg = e instanceof Error ? e.message : String(e);
@@ -1007,8 +1008,7 @@
     if (failed > 0) m += `, ${failed} failed`;
     return m;
   }
-  async function runSync(ctx, opts = {}) {
-    const timeoutMs = opts.timeoutMs ?? 15e3;
+  async function runSync(ctx) {
     const token = await ctx.secrets.get("token");
     if (!token) {
       ctx.ui.notify(NO_TOKEN);
@@ -1025,12 +1025,12 @@
       const full = store.runCount % FULL_SYNC_EVERY === 0;
       let base = store.remote;
       if (full && store.syncToken !== "*") {
-        base = foldSync(base, await syncRead(ctx, token, store.syncToken, timeoutMs), config.doingLabel);
+        base = foldSync(base, await syncRead(ctx, token, store.syncToken, SYNC_TIMEOUT_MS), config.doingLabel);
       }
-      const res = await syncRead(ctx, token, full ? "*" : store.syncToken, timeoutMs);
+      const res = await syncRead(ctx, token, full ? "*" : store.syncToken, SYNC_TIMEOUT_MS);
       syncToken = res.syncToken;
       remote = foldSync(base, res, config.doingLabel);
-      if (res.fullSync) await resolveVanished(ctx, token, remote, store.snapshot, config.doingLabel, timeoutMs);
+      if (res.fullSync) await resolveVanished(ctx, token, remote, store.snapshot, config.doingLabel, SYNC_TIMEOUT_MS);
       const local = await readLocal(ctx, config);
       const probed = await probeSnapshotBlocks(ctx, store.snapshot, config.namespace, new Set(local.tasks.map((t) => t.blockId)));
       plan = planSync({
@@ -1047,7 +1047,7 @@
       for (const x of plan.conflicts) {
         ctx.log.warn(`conflict ${x.todoistId} ${x.field}: outl=${JSON.stringify(x.local)} todoist=${JSON.stringify(x.remote)} winner=${x.winner}`);
       }
-      result = await applyPlan(ctx, token, plan, timeoutMs);
+      result = await applyPlan(ctx, token, plan, SYNC_TIMEOUT_MS);
     } catch (e) {
       return failure(ctx, e);
     }

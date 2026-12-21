@@ -170,12 +170,8 @@ function syncPage(c: Ctx, slug: string, projectId: string): void {
 function renameProject(c: Ctx, p: RemoteProject, page: LocalPage, path: string[]): void {
   const names = c.plan.projectNames;
   const remoteName = path[path.length - 1];
-  if (p.isInbox) {
-    names[p.id] = remoteName;
-    return;
-  }
   const localName = page.path[page.path.length - 1] ?? remoteName;
-  if (eq(localName, remoteName)) {
+  if (p.isInbox || eq(localName, remoteName)) {
     names[p.id] = remoteName;
     return;
   }
@@ -429,7 +425,7 @@ function remoteOnlyTasks(c: Ctx): void {
   for (const slug of c.newPages.keys()) pageTrees.set(slug, []);
 
   if (c.canPull) {
-    const fresh = unlinkedRemote(c).filter((r) => !c.links.has(r.id));
+    const fresh = unlinkedRemote(c);
     const nodes = new Map(fresh.map((r) => [r.id, remoteNode(r)]));
     for (const r of fresh) {
       const node = nodes.get(r.id) as TreeNode;
@@ -465,10 +461,9 @@ function localOnlyTasks(c: Ctx): void {
   if (!c.canPush) return;
   const doing = c.input.config.doingLabel;
   const fresh = c.tasks
-    .map((t, i) => ({ t, i }))
-    .filter(({ t }) => !t.todoistId && !c.idOfBlock.has(t.blockId) && c.pageProject.has(t.pageSlug))
-    .sort((a, b) => a.t.depth - b.t.depth || a.i - b.i);
-  for (const { t } of fresh) {
+    .filter((t) => !t.todoistId && !c.idOfBlock.has(t.blockId) && c.pageProject.has(t.pageSlug))
+    .sort((a, b) => a.depth - b.depth);
+  for (const t of fresh) {
     const temp = tempItem(t.blockId);
     const pl = localPlacement(c, t);
     const args: Record<string, unknown> = { ...contentArgs(t.fields, doing, null), project_id: pl.projectId };
@@ -491,24 +486,25 @@ function localOnlyTasks(c: Ctx): void {
 
 function deletes(c: Ctx): void {
   const { snapshot, remote, missingBlocks, offScopeBlocks, config } = c.input;
-  const outl: { id: string; blockId: string | null }[] = [];
+  const real: { id: string; blockId: string }[] = [];
   const todoist: string[] = [];
   for (const [id, entry] of Object.entries(snapshot)) {
     const r = remote.tasks[id];
     if (!r) continue;
     if (r.isDeleted) {
-      if (c.canPull) outl.push({ id, blockId: c.links.get(id)?.blockId ?? null });
+      if (!c.canPull) continue;
+      const block = c.links.get(id);
+      if (block) real.push({ id, blockId: block.blockId });
+      else delete c.plan.snapshot[id]; // block already gone
     } else if (c.canPush && entry.blockId !== "" && (missingBlocks.has(entry.blockId) || offScopeBlocks.has(entry.blockId))) {
       todoist.push(id);
     }
   }
-  const real = outl.filter((o) => o.blockId !== null);
-  for (const o of outl.filter((x) => x.blockId === null)) delete c.plan.snapshot[o.id]; // block already gone
   if (real.length > config.deleteLimit) {
     c.plan.skippedDeletes.outl = real.length;
   } else {
     for (const o of real) {
-      c.plan.intents.push({ kind: "delete", blockId: o.blockId as string });
+      c.plan.intents.push({ kind: "delete", blockId: o.blockId });
       delete c.plan.snapshot[o.id];
       c.plan.counts.deleted++;
     }

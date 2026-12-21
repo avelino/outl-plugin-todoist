@@ -1,4 +1,4 @@
-import type { Conflict, Placement, State, TaskFields } from "./model";
+import type { Conflict, Direction, Placement, State, TaskFields } from "./model";
 
 type Side = { fields: TaskFields; placement: Placement };
 
@@ -8,7 +8,7 @@ export interface MergeInput {
   local: Side;
   remote: Side & { updatedAt: string };
   localEditedAt: number | null; // ms, from onOp
-  direction: "both" | "push" | "pull";
+  direction: Direction;
 }
 
 export interface MergeResult {

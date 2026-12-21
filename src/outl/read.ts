@@ -1,4 +1,4 @@
-import type { Block, PluginContext } from "@outl/plugin-sdk";
+import type { Block, Page, PluginContext } from "@outl/plugin-sdk";
 import type { Config, LocalPage, LocalSection, LocalState, LocalTask, Snapshot } from "../model";
 import { fieldsFromBlock } from "./fields";
 
@@ -9,14 +9,18 @@ function pathUnder(namespace: string, title: string): string[] | null {
   return path.length > 0 ? path : null;
 }
 
+/** The project path of a synced page, or null when the page is out of scope. */
+function scopedPath(p: Page, namespace: string): string[] | null {
+  if (p.kind === "journal" || p.props?.["todoist-archived"] === "true") return null;
+  return pathUnder(namespace, p.title);
+}
+
 /** Scan every live namespace page and return its pages, section blocks and task blocks. */
 export async function readLocal(ctx: PluginContext, config: Config): Promise<LocalState> {
   const state: LocalState = { pages: [], sections: [], tasks: [] };
   for (const p of await ctx.page.list()) {
-    if (p.kind === "journal") continue;
-    const path = pathUnder(config.namespace, p.title);
+    const path = scopedPath(p, config.namespace);
     if (!path) continue;
-    if (p.props?.["todoist-archived"] === "true") continue;
     if (config.projects.length > 0 && !config.projects.includes(path[0].toLowerCase())) continue;
     const page: LocalPage = {
       slug: p.slug,
@@ -97,7 +101,7 @@ export async function probeSnapshotBlocks(
       continue;
     }
     const p = pages.get(block.page);
-    if (!p || p.kind === "journal" || !pathUnder(namespace, p.title) || p.props?.["todoist-archived"] === "true") {
+    if (!p || !scopedPath(p, namespace)) {
       offScope.add(entry.blockId);
     }
   }

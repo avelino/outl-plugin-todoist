@@ -11,7 +11,7 @@ export const emptyRemote = (): RemoteState => ({ projects: {}, sections: {}, tas
  */
 export function foldSync(prev: RemoteState, res: SyncReadResult, doingLabel: string): RemoteState {
   const next: RemoteState = res.fullSync
-    ? { projects: {}, sections: {}, tasks: {} }
+    ? emptyRemote()
     : { projects: { ...prev.projects }, sections: { ...prev.sections }, tasks: { ...prev.tasks } };
   if (res.fullSync) {
     for (const t of Object.values(prev.tasks)) if (t.fields.state === "DONE") next.tasks[t.id] = t;

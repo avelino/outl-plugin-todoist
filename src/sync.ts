@@ -1,5 +1,5 @@
 import type { PluginContext } from "@outl/plugin-sdk";
-import { applyPlan } from "./apply";
+import { applyPlan, type ApplyResult } from "./apply";
 import { readConfig } from "./config";
 import type { RemoteState, Snapshot, SyncPlan } from "./model";
 import { readLocal, probeSnapshotBlocks } from "./outl/read";
@@ -16,6 +16,7 @@ export interface SyncSummary {
 
 const FULL_SYNC_EVERY = 12; // runs; about an hour at 5 minute ticks
 const MAX_PROBES = 20;
+const SYNC_TIMEOUT_MS = 15000;
 const NO_TOKEN = "No Todoist token. Run: outl plugin secret set run.avelino.todoist token";
 
 function failure(ctx: PluginContext, e: unknown): SyncSummary {
@@ -73,8 +74,7 @@ function summary(plan: SyncPlan, failed: number): string {
   return m;
 }
 
-export async function runSync(ctx: PluginContext, opts: { timeoutMs?: number } = {}): Promise<SyncSummary> {
-  const timeoutMs = opts.timeoutMs ?? 15000;
+export async function runSync(ctx: PluginContext): Promise<SyncSummary> {
   const token = await ctx.secrets.get("token");
   if (!token) {
     ctx.ui.notify(NO_TOKEN);
@@ -83,7 +83,7 @@ export async function runSync(ctx: PluginContext, opts: { timeoutMs?: number } =
 
   let store: Store;
   let plan: SyncPlan;
-  let result: Awaited<ReturnType<typeof applyPlan>>;
+  let result: ApplyResult;
   let syncToken: string;
   let remote: RemoteState;
   try {
@@ -94,12 +94,12 @@ export async function runSync(ctx: PluginContext, opts: { timeoutMs?: number } =
     // A full read lists open items only. Fold in the incremental changes first so a task completed
     // since the last run lands as DONE instead of looking vanished (and deleted).
     if (full && store.syncToken !== "*") {
-      base = foldSync(base, await syncRead(ctx, token, store.syncToken, timeoutMs), config.doingLabel);
+      base = foldSync(base, await syncRead(ctx, token, store.syncToken, SYNC_TIMEOUT_MS), config.doingLabel);
     }
-    const res = await syncRead(ctx, token, full ? "*" : store.syncToken, timeoutMs);
+    const res = await syncRead(ctx, token, full ? "*" : store.syncToken, SYNC_TIMEOUT_MS);
     syncToken = res.syncToken;
     remote = foldSync(base, res, config.doingLabel);
-    if (res.fullSync) await resolveVanished(ctx, token, remote, store.snapshot, config.doingLabel, timeoutMs);
+    if (res.fullSync) await resolveVanished(ctx, token, remote, store.snapshot, config.doingLabel, SYNC_TIMEOUT_MS);
     const local = await readLocal(ctx, config);
     const probed = await probeSnapshotBlocks(ctx, store.snapshot, config.namespace, new Set(local.tasks.map((t) => t.blockId)));
     plan = planSync({
@@ -116,7 +116,7 @@ export async function runSync(ctx: PluginContext, opts: { timeoutMs?: number } =
     for (const x of plan.conflicts) {
       ctx.log.warn(`conflict ${x.todoistId} ${x.field}: outl=${JSON.stringify(x.local)} todoist=${JSON.stringify(x.remote)} winner=${x.winner}`);
     }
-    result = await applyPlan(ctx, token, plan, timeoutMs);
+    result = await applyPlan(ctx, token, plan, SYNC_TIMEOUT_MS);
   } catch (e) {
     return failure(ctx, e);
   }

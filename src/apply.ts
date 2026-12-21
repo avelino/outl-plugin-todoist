@@ -8,15 +8,16 @@ export interface ApplyResult {
 }
 
 /** Send the commands, then emit every outl intent. Writes are buffered by the host and land after the handler returns. */
-export async function applyPlan(ctx: PluginContext, token: string, plan: SyncPlan, timeoutMs = 15000): Promise<ApplyResult> {
+export async function applyPlan(ctx: PluginContext, token: string, plan: SyncPlan, timeoutMs: number): Promise<ApplyResult> {
   const result: ApplyResult = { failedUuids: [], tempIds: {} };
   if (plan.commands.length > 0) {
     const res = await syncWrite(ctx, token, plan.commands, timeoutMs);
     result.tempIds = res.tempIds;
-    result.failedUuids = plan.commands.filter((c) => res.status[c.uuid] !== "ok").map((c) => c.uuid);
     for (const c of plan.commands) {
       const s = res.status[c.uuid];
-      if (s !== "ok") ctx.log.warn(`todoist rejected ${c.type} ${c.uuid}: ${typeof s === "object" ? s.error : "no status"}`);
+      if (s === "ok") continue;
+      result.failedUuids.push(c.uuid);
+      ctx.log.warn(`todoist rejected ${c.type} ${c.uuid}: ${typeof s === "object" ? s.error : "no status"}`);
     }
   }
   for (const intent of plan.intents) await emit(ctx, intent, result.tempIds);
