@@ -1,0 +1,48 @@
+{
+  "$schema": "https://outl.app/schemas/plugin-v1.json",
+  "id": "run.avelino.todoist",
+  "name": "Todoist",
+  "version": "0.1.0",
+  "api": "^1.1",
+  "engines": {
+    "outl": ">=0.14.0"
+  },
+  "main": "index.js",
+  "description": "Sync outl pages with Todoist projects in both directions.",
+  "author": "Avelino <avelinorun@gmail.com>",
+  "license": "MIT",
+  "repository": "https://github.com/avelino/outl-plugin-todoist",
+  "category": "productivity",
+  "capabilities": [
+    "op-hook",
+    "slash-command",
+    "toolbar-button",
+    "config-schema"
+  ],
+  "permissions": [
+    "read-page",
+    "write-page",
+    "submit-op",
+    "read-op-log",
+    "storage:local",
+    "secrets",
+    "network:api.todoist.com"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "id": "todoist-sync",
+        "title": "Todoist: sync now",
+        "description": "Sync outl task pages with Todoist projects."
+      }
+    ],
+    "toolbar": [
+      {
+        "command": "todoist-sync",
+        "icon": "✅",
+        "title": "Sync with Todoist"
+      }
+    ],
+    "configSchema": "config.schema.json"
+  }
+}

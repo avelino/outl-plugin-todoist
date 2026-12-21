@@ -1,0 +1,22 @@
+{
+  "name": "outl-plugin-todoist",
+  "version": "0.1.0",
+  "description": "outl plugin that syncs outl pages with Todoist projects in both directions.",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "esbuild src/index.ts --bundle --format=iife --platform=neutral --target=es2022 --sourcemap --outfile=index.js",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "check": "tsc --noEmit && esbuild src/index.ts --bundle --format=iife --platform=neutral --target=es2022 --outfile=index.js"
+  },
+  "dependencies": {
+    "@outl/plugin-sdk": "0.14.0-beta.350"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.5.0",
+    "esbuild": "^0.24.0",
+    "typescript": "^5.9.0"
+  }
+}

@@ -1,0 +1,47 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Todoist config",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "token": {
+      "type": "string",
+      "title": "Todoist API token",
+      "description": "API token from Todoist Settings → Integrations → Developer. Stored in the OS keychain, never in the workspace. Set it with `outl plugin secret set run.avelino.todoist token`.",
+      "x-outl-secret": true
+    },
+    "direction": {
+      "type": "string",
+      "title": "Direction",
+      "description": "`both` syncs each way, `push` only sends outl changes to Todoist, `pull` only brings Todoist changes into outl.",
+      "enum": ["both", "push", "pull"],
+      "default": "both"
+    },
+    "doingLabel": {
+      "type": "string",
+      "title": "Doing label",
+      "description": "Todoist label that maps to the outl DOING state.",
+      "default": "doing"
+    },
+    "projects": {
+      "type": "array",
+      "title": "Projects",
+      "description": "Project names to sync. Empty syncs all projects.",
+      "items": { "type": "string" },
+      "default": []
+    },
+    "namespace": {
+      "type": "string",
+      "title": "Namespace",
+      "description": "Pages are titled `<namespace>/<project path>`.",
+      "default": "todoist"
+    },
+    "deleteLimit": {
+      "type": "integer",
+      "title": "Delete limit",
+      "description": "Maximum deletions applied per side in one sync. Beyond it, deletions are skipped.",
+      "minimum": 0,
+      "default": 5
+    }
+  }
+}
