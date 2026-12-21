@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
 - Recurring tasks keep their recurrence. A date change now sends the recurrence text, `is_recurring`, language and timezone together, and in its own `item_update`, so a refused text never blocks another edit. A text change sends the text alone. A missing `scheduled::` or `repeat::` is not an edit.
 - One tick is one advance. A `DONE` closes a recurring task only if the date Todoist holds is the one the block showed. Otherwise Todoist's state wins and the block goes back to `TODO` with the new date, counted in the summary as `N completion(s) not sent (date changed in Todoist)`. The reset is written only if the close went through (`ifFailed`). The hook reads the task first and sends nothing if the date moved. A recurring task is never reopened with `item_uncomplete`.

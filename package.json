@@ -1,6 +1,6 @@
 {
   "name": "outl-plugin-todoist",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "outl plugin that syncs outl pages with Todoist projects in both directions.",
   "license": "MIT",
   "private": true,

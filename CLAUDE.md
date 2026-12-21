@@ -78,6 +78,6 @@ bun run build       # esbuild -> index.js
 ## Checklist before done
 
 - [ ] `bun run typecheck && bun test && bun run build` green.
-- [ ] Smoke test: `outl plugin install . --yes`, then `outl plugin run run.avelino.todoist todoist-sync` without a token prints the setup hint. Use a throwaway account for live runs, never a real one.
+- [ ] Smoke test: `outl plugin install . --yes`, then `outl plugin run run.avelino.todoist todoist-sync` without a token prints the setup hint. Use a throwaway account for live runs, never a real one. The token is in the OS keychain by plugin id, so a temp workspace on a machine that has one syncs with that account: change `id` in a copy of `plugin.json` to run without it.
 - [ ] CHANGELOG updated.
 - [ ] `@outl/plugin-sdk` stays pinned to a published version if you touched APIs.
