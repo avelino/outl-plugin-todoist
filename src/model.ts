@@ -52,6 +52,7 @@ export interface LocalTask {
   parentBlockId: string | null; // nearest ancestor that is a task
   sectionBlockId: string | null; // nearest ancestor that is a section block
   depth: number; // 0 = no task ancestor
+  notes: string[]; // direct children that are not tasks: the user's own notes
 }
 
 export interface LocalState {
@@ -81,6 +82,8 @@ export interface RemoteTask {
   updatedAt: string; // ISO
   isRecurring: boolean;
   isDeleted: boolean;
+  /** What Todoist holds for the due besides the date: a date change must send it back, or the recurrence loses it. Absent in stores saved before it existed. */
+  due?: { string: string | null; lang: string | null; timezone: string | null };
 }
 export interface RemoteState {
   projects: Record<string, RemoteProject>;
@@ -96,6 +99,55 @@ export interface SnapshotEntry {
 }
 export type Snapshot = Record<string, SnapshotEntry>; // keyed by Todoist task id
 
+/**
+ * What one run asked the host to write into a block (a pull, a move or a link), kept with the run id
+ * until the next run. The host may skip a write when the user edited the block meanwhile and reports
+ * it through `ctx.writes.rejected()`; the next run puts `prev` back for exactly those writes.
+ */
+export interface PendingPull {
+  id: string; // Todoist task id (a temp id inside a plan)
+  blockId: string;
+  prev: SnapshotEntry | null; // the entry before this run
+  link: boolean; // the run wrote the todoist-id prop
+  fields: Partial<TaskFields>; // pulled fields and the value written for each
+  move: MoveTarget | null; // pulled placement change
+  deleted?: boolean; // the run mirrored a Todoist delete: `prev` is the entry it removed, put back if the block delete was skipped
+}
+
+/**
+ * A section or project link written by one run (a `todoist-section-id` block prop or a
+ * `todoist-project-id` page prop), kept with the run id. When the host reports the write as rejected,
+ * the next run writes the same link again instead of recreating the section or project.
+ */
+export interface PendingLink {
+  blockId?: string; // section block
+  slug?: string; // project page
+  key: "todoist-section-id" | "todoist-project-id";
+  id: string; // the real Todoist id
+}
+
+/**
+ * What one run was about to send for a task. Written to storage before the request and cleared when
+ * the run saves its store, so a response that never came back leaves it behind for the next run.
+ * A `push` carries only the fields (and the placement, when a move was sent) that differed; an `add`
+ * carries everything the task was created with. A placement ref that was a temp id of that run is
+ * `TEMP_REF`: it names a real thing the next run cannot recognize.
+ */
+export interface OutboxEntry {
+  kind: "add" | "push";
+  id: string; // Todoist task id; the temp id for an add
+  blockId: string;
+  fields: Partial<TaskFields>;
+  placement: Placement | null;
+  /** An add: Todoist answered a resend with "ok" and no temp id, so the first send did create the task. */
+  landed?: boolean;
+  /**
+   * A push that closed a recurring task: the date of the occurrence it closed. Null when the recurrence went
+   * out in the same request with no date, so Todoist chose one the plugin has not seen.
+   */
+  closing?: string | null;
+}
+
 export interface TodoistCommand {
   type: string;
   uuid: string;
@@ -104,7 +156,8 @@ export interface TodoistCommand {
 }
 
 export type OutlIntent =
-  | { kind: "edit"; blockId: string; text: string }
+  /** `ifFailed`: a recurring close resets the block, but only once Todoist took the close; if that command failed, `text` is written instead. */
+  | { kind: "edit"; blockId: string; text: string; ifFailed?: { uuid: string; text: string } }
   | { kind: "setProp"; blockId: string; key: string; value: string | null }
   | { kind: "setPageProp"; slug: string; key: string; value: string | null }
   | { kind: "appendToPage"; slug: string; tree: TreeNode[] }
@@ -131,7 +184,15 @@ export interface SyncPlan {
   commandOwners: Record<string, string>;
   conflicts: Conflict[];
   skippedDeletes: { outl: number; todoist: number };
-  counts: { created: number; updated: number; deleted: number; closed: number };
+  counts: { created: number; updated: number; deleted: number; closed: number; notSent: number };
+  /** Recurring tasks whose block is gone: the plugin leaves the task alone (only Todoist ends a recurrence). */
+  recurringKept: string[];
+  /** Pulls and links whose landing the next run verifies. */
+  pending: PendingPull[];
   /** Next project-name base (Todoist project id -> name agreed at this sync). */
   projectNames: Record<string, string>;
+  /** Task ids appended as new blocks by this plan: their block id is unknown until the next run. */
+  pulled: string[];
+  /** What the commands of this plan carry, for the outbox. */
+  outbox: OutboxEntry[];
 }

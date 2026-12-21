@@ -20,14 +20,15 @@ export async function applyPlan(ctx: PluginContext, token: string, plan: SyncPla
       ctx.log.warn(`todoist rejected ${c.type} ${c.uuid}: ${typeof s === "object" ? s.error : "no status"}`);
     }
   }
-  for (const intent of plan.intents) await emit(ctx, intent, result.tempIds);
+  const failed = new Set(result.failedUuids);
+  for (const intent of plan.intents) await emit(ctx, intent, result.tempIds, failed);
   return result;
 }
 
-async function emit(ctx: PluginContext, intent: OutlIntent, tempIds: Record<string, string>): Promise<void> {
+async function emit(ctx: PluginContext, intent: OutlIntent, tempIds: Record<string, string>, failed: Set<string>): Promise<void> {
   switch (intent.kind) {
     case "edit":
-      return ctx.blocks.edit(intent.blockId, intent.text);
+      return ctx.blocks.edit(intent.blockId, intent.ifFailed && failed.has(intent.ifFailed.uuid) ? intent.ifFailed.text : intent.text);
     case "setProp":
       return ctx.blocks.setProp(intent.blockId, intent.key, intent.value);
     case "setPageProp":

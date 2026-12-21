@@ -13,7 +13,7 @@
     "direction": {
       "type": "string",
       "title": "Direction",
-      "description": "`both` syncs each way, `push` only sends outl changes to Todoist, `pull` only brings Todoist changes into outl.",
+      "description": "`both` syncs each way, `push` only sends outl changes to Todoist (the date, recurrence and completion of recurring tasks still come back), `pull` only brings Todoist changes into outl.",
       "enum": ["both", "push", "pull"],
       "default": "both"
     },

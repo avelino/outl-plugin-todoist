@@ -40,6 +40,9 @@ function scanPage(page: LocalPage, blocks: Block[], doingLabel: string, out: Loc
   const hasTaskChild = new Set<string>();
   for (const b of blocks) if (b.todo != null && b.parent) hasTaskChild.add(b.parent);
 
+  const notes = new Map<string, string[]>();
+  for (const b of blocks) if (b.todo == null && b.parent) notes.set(b.parent, [...(notes.get(b.parent) ?? []), b.id]);
+
   const sectionIds = new Set<string>();
   for (const b of blocks) {
     if (b.todo != null) continue;
@@ -74,36 +77,26 @@ function scanPage(page: LocalPage, blocks: Block[], doingLabel: string, out: Loc
       parentBlockId,
       sectionBlockId,
       depth,
+      notes: notes.get(b.id) ?? [],
     };
     out.tasks.push(task);
   }
 }
 
 /**
- * For snapshot entries whose block was not scanned (`scanned`), look the block up directly.
- * missing: the block is gone. offScope: it still exists but moved out of the synced namespace
- * (or onto an archived page). Both sets hold snapshot block ids (what plan.ts consumes).
+ * For snapshot entries whose block was not scanned (`scanned`), look the block up directly: missing
+ * means it is gone. A block that still exists but sits outside the synced pages (a renamed page, a
+ * changed namespace, an archived project) is out of sight, not deleted: nothing follows from that.
  */
 export async function probeSnapshotBlocks(
   ctx: PluginContext,
   snapshot: Snapshot,
-  namespace: string,
   scanned: ReadonlySet<string> = new Set(),
-): Promise<{ missing: Set<string>; offScope: Set<string> }> {
+): Promise<Set<string>> {
   const missing = new Set<string>();
-  const offScope = new Set<string>();
-  const pages = new Map((await ctx.page.list()).map((p) => [p.slug, p]));
   for (const entry of Object.values(snapshot)) {
     if (!entry.blockId || scanned.has(entry.blockId)) continue;
-    const block = await ctx.blocks.get(entry.blockId);
-    if (!block) {
-      missing.add(entry.blockId);
-      continue;
-    }
-    const p = pages.get(block.page);
-    if (!p || !scopedPath(p, namespace)) {
-      offScope.add(entry.blockId);
-    }
+    if (!(await ctx.blocks.get(entry.blockId))) missing.add(entry.blockId);
   }
-  return { missing, offScope };
+  return missing;
 }

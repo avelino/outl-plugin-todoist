@@ -81,7 +81,7 @@ describe("readLocal", () => {
 });
 
 describe("probeSnapshotBlocks", () => {
-  test("reports missing and off-scope blocks", async () => {
+  test("reports only missing blocks: an off-scope one is out of sight", async () => {
     const entry = (blockId: string) => ({
       blockId,
       fields: { content: "x", state: "TODO" as const, scheduled: null, deadline: null, repeat: null, priority: 4 as const, labels: [] },
@@ -93,8 +93,7 @@ describe("probeSnapshotBlocks", () => {
       pages: [page("todoist-p", "todoist/p"), page("elsewhere", "notes/x"), page("todoist-old", "todoist/old", { "todoist-archived": "true" })],
       blocks: [blk("b", "elsewhere", "x", { todo: "TODO" }), blk("c", "todoist-p", "x", { todo: "TODO" }), blk("f", "todoist-old", "x")],
     });
-    const r = await probeSnapshotBlocks(ctx, snapshot, "todoist", new Set(["c"]));
-    expect([...r.missing].sort()).toEqual(["a", "d"]);
-    expect([...r.offScope].sort()).toEqual(["b", "f"]);
+    const missing = await probeSnapshotBlocks(ctx, snapshot, new Set(["c"]));
+    expect([...missing].sort()).toEqual(["a", "d"]);
   });
 });

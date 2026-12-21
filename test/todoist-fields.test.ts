@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { TaskFields } from "../src/model";
+import { rtask } from "./fixtures";
 import { contentArgs, remoteProjectFromJson, remoteSectionFromJson, remoteTaskFromItem, type TodoistItem } from "../src/todoist/fields";
 
 const item: TodoistItem = {
@@ -53,6 +54,13 @@ describe("remoteTaskFromItem", () => {
   test("utc due becomes local", () => {
     const due = { date: "2026-12-20T12:00:00Z", is_recurring: false, string: "x" };
     expect(remoteTaskFromItem({ ...item, due }, "doing").fields.scheduled).toBe(localMinute(new Date("2026-12-20T12:00:00Z")));
+  });
+
+  test("keeps what Todoist gave for the due: text, language and fixed timezone", () => {
+    const due = { date: "2026-12-20T09:00:00", is_recurring: true, string: "todo dia", lang: "pt", timezone: "America/Sao_Paulo" };
+    expect(remoteTaskFromItem({ ...item, due }, "doing").due).toEqual({ string: "todo dia", lang: "pt", timezone: "America/Sao_Paulo" });
+    expect(remoteTaskFromItem({ ...item, due: { date: "2026-12-20", string: "x" } }, "doing").due).toEqual({ string: "x", lang: null, timezone: null });
+    expect(remoteTaskFromItem({ ...item, due: null }, "doing").due).toBeUndefined();
   });
 
   test("recurring keeps the string", () => {
@@ -144,5 +152,52 @@ describe("contentArgs", () => {
 
   test("state change to DONE is not a content arg", () => {
     expect(contentArgs({ ...fields, state: "DONE" }, "doing", { ...fields, state: "TODO" })).toEqual({});
+  });
+});
+
+describe("contentArgs on a recurring task", () => {
+  const remote = rtask({
+    isRecurring: true,
+    fields: { repeat: "toda semana", scheduled: "2026-12-20T09:00" },
+    due: { string: "toda semana", lang: "pt", timezone: "America/Sao_Paulo" },
+  });
+  const f = (o: Partial<TaskFields> = {}): TaskFields => ({ ...remote.fields, ...o });
+  const args = (next: TaskFields, r = remote) => contentArgs(next, "doing", r.fields, r);
+
+  test("a date change keeps the text, the language and the timezone", () => {
+    expect(args(f({ scheduled: "2026-12-27T09:00" })).due).toEqual({
+      string: "toda semana",
+      date: "2026-12-27T09:00:00",
+      is_recurring: true,
+      lang: "pt",
+      timezone: "America/Sao_Paulo",
+    });
+  });
+
+  test("a text change sends the text alone, with its language: Todoist parses it", () => {
+    expect(args(f({ repeat: "todo dia" })).due).toEqual({ string: "todo dia", lang: "pt", timezone: "America/Sao_Paulo" });
+    expect(args(f({ repeat: "todo dia", scheduled: "2026-12-27T09:00" })).due).toEqual({ string: "todo dia", lang: "pt", timezone: "America/Sao_Paulo" });
+  });
+
+  test("no change sends no due", () => {
+    expect(args(f())).toEqual({});
+  });
+
+  test("an empty merged repeat never sends a due, and neither does a task Todoist keeps with no text", () => {
+    expect("due" in args(f({ repeat: null, scheduled: null }))).toBe(false);
+    expect("due" in args(f({ repeat: null, scheduled: "2026-12-27T09:00" }))).toBe(false);
+    const bare = rtask({ isRecurring: true, fields: { repeat: null, scheduled: "2026-12-20" } });
+    expect("due" in contentArgs({ ...bare.fields, scheduled: "2026-12-21" }, "doing", bare.fields, bare)).toBe(false);
+  });
+
+  test("a task with no language or timezone sends neither", () => {
+    const plain = rtask({ isRecurring: true, fields: { repeat: "every day", scheduled: "2026-12-20" }, due: { string: "every day", lang: null, timezone: null } });
+    expect(contentArgs({ ...plain.fields, scheduled: "2026-12-21" }, "doing", plain.fields, plain).due).toEqual({ string: "every day", date: "2026-12-21", is_recurring: true });
+  });
+
+  test("a task that is not recurring yet becomes one with text and date; removing the date clears the due", () => {
+    const plain = rtask({ fields: { scheduled: "2026-12-20" } });
+    expect(contentArgs({ ...plain.fields, repeat: "every day" }, "doing", plain.fields, plain).due).toEqual({ string: "every day", date: "2026-12-20", is_recurring: true });
+    expect(contentArgs({ ...plain.fields, scheduled: null }, "doing", plain.fields, plain).due).toBeNull();
   });
 });

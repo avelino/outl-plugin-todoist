@@ -57,6 +57,7 @@ export const task = (o: Partial<Omit<LocalTask, "fields">> & { fields?: Partial<
   parentBlockId: null,
   sectionBlockId: null,
   depth: 0,
+  notes: [],
   ...o,
   fields: fields(o.fields),
 });
@@ -115,7 +116,10 @@ export function input(o: {
   localEdits?: Record<string, number>;
   projectNames?: Record<string, string>;
   missingBlocks?: string[];
-  offScopeBlocks?: string[];
+  deletedPulls?: string[];
+  recurringKept?: string[];
+  heldAdds?: string[];
+  retryDeletes?: boolean;
 } = {}): PlanInput {
   const by = <T extends { id: string }>(xs: T[]): Record<string, T> => Object.fromEntries(xs.map((x) => [x.id, x]));
   return {
@@ -126,7 +130,11 @@ export function input(o: {
     localEdits: o.localEdits ?? {},
     projectNames: o.projectNames ?? {},
     missingBlocks: new Set(o.missingBlocks ?? []),
-    offScopeBlocks: new Set(o.offScopeBlocks ?? []),
     runId: "run1",
+    relinks: [],
+    deletedPulls: new Set(o.deletedPulls ?? []),
+    heldAdds: new Set(o.heldAdds ?? []),
+    recurringKept: o.recurringKept ?? [],
+    retryDeletes: o.retryDeletes ?? true,
   };
 }

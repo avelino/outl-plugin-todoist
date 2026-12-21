@@ -1,21 +1,26 @@
 import type { MoveTarget, TreeNode } from "@outl/plugin-sdk";
 import { stableUuid } from "./hash";
-import { mergeTask, type MergeResult } from "./merge";
+import { mergeTask, norm, type MergeResult } from "./merge";
 import type {
   Config,
   LocalPage,
   LocalState,
   LocalTask,
+  OutboxEntry,
+  PendingLink,
+  PendingPull,
   Placement,
   RemoteProject,
   RemoteState,
   RemoteTask,
   Snapshot,
+  SnapshotEntry,
   SyncPlan,
   TaskFields,
   TodoistCommand,
 } from "./model";
 import { blockText, fieldProps } from "./outl/fields";
+import { TEMP_REF } from "./outbox";
 import { contentArgs } from "./todoist/fields";
 
 export interface PlanInput {
@@ -26,9 +31,16 @@ export interface PlanInput {
   localEdits: Record<string, number>; // blockId -> ms
   projectNames: Record<string, string>; // project id -> name at last sync
   missingBlocks: Set<string>; // snapshot blockIds that ctx.blocks.get() returned null for
-  offScopeBlocks: Set<string>; // snapshot blockIds that live on a page outside the namespace
   runId: string; // makes non-add uuids unique per run
+  relinks: PendingLink[]; // section and project links the host skipped last run
+  deletedPulls: Set<string>; // pulled tasks (snapshot entry without a block) whose block the user deleted
+  retryDeletes: boolean; // the host cannot say which writes it skipped: a block holding a dead task id is deleted again
+  heldAdds: Set<string>; // blocks whose add landed in Todoist but whose task is not listed: do not add them again
+  recurringKept: string[]; // tasks an earlier run left in Todoist because their block was gone
 }
+
+/** The block id of a pulled entry whose block the user deleted and whose task stays: the block is gone, the entry is settled. */
+const TRASHED_PREFIX = "trashed:";
 
 // ---------------------------------------------------------------- pure helpers
 
@@ -75,6 +87,7 @@ interface Ctx {
   tasks: LocalTask[]; // after dedup
   byBlock: Map<string, LocalTask>;
   idOfBlock: Map<string, string>; // block -> todoist task id (own or adopted)
+  adopted: Set<string>; // todoist task ids linked by a todoist-id write in this plan
   links: Map<string, LocalTask>; // todoist task id -> block
   pageProject: Map<string, string>; // synced page slug -> project id (or temp id)
   projectSlug: Map<string, string>; // remote project id -> synced page slug
@@ -95,8 +108,12 @@ function newCtx(input: PlanInput): Ctx {
       commandOwners: {},
       conflicts: [],
       skippedDeletes: { outl: 0, todoist: 0 },
-      counts: { created: 0, updated: 0, deleted: 0, closed: 0 },
+      counts: { created: 0, updated: 0, deleted: 0, closed: 0, notSent: 0 },
+      recurringKept: [],
+      pending: [],
       projectNames: { ...input.projectNames },
+      pulled: [],
+      outbox: [],
     },
     creates: [],
     rest: [],
@@ -105,6 +122,7 @@ function newCtx(input: PlanInput): Ctx {
     tasks: [],
     byBlock: new Map(),
     idOfBlock: new Map(),
+    adopted: new Set(),
     links: new Map(),
     pageProject: new Map(),
     projectSlug: new Map(),
@@ -116,37 +134,77 @@ function newCtx(input: PlanInput): Ctx {
 }
 
 /** A command that is not an add: uuid is stable inside one run, unique across runs. */
-function emit(c: Ctx, type: string, owner: string, args: Record<string, unknown>): void {
-  const uuid = stableUuid(`${c.input.runId}:${type}:${owner}`);
+function emit(c: Ctx, type: string, owner: string, args: Record<string, unknown>, tag = ""): string {
+  const uuid = stableUuid(`${c.input.runId}:${type}:${owner}${tag}`);
   c.rest.push({ type, uuid, args });
   c.plan.commandOwners[uuid] = owner;
+  return uuid;
+}
+
+/** A parent block counts only while its task is alive in Todoist, or is about to be created: a dead parent would fail every child forever. */
+function parentRef(c: Ctx, parentBlockId: string | null): string | null {
+  if (!parentBlockId) return null;
+  const id = c.idOfBlock.get(parentBlockId);
+  if (id) return c.input.remote.tasks[id] && !c.input.remote.tasks[id].isDeleted ? id : null;
+  return c.byBlock.has(parentBlockId) ? tempItem(parentBlockId) : null;
+}
+
+/** The block sits under a block whose task is gone: it follows Todoist's placement out of it. */
+function underDeadParent(c: Ctx, t: LocalTask): boolean {
+  return t.parentBlockId !== null && c.idOfBlock.has(t.parentBlockId) && parentRef(c, t.parentBlockId) === null;
 }
 
 function localPlacement(c: Ctx, t: LocalTask): Placement {
-  const parent = t.parentBlockId;
   return {
     projectId: c.pageProject.get(t.pageSlug) ?? "",
     sectionId: t.sectionBlockId ? (c.sectionRef.get(t.sectionBlockId) ?? null) : null,
-    parentId: parent ? (c.idOfBlock.get(parent) ?? (c.byBlock.has(parent) ? tempItem(parent) : null)) : null,
+    parentId: parentRef(c, t.parentBlockId),
   };
 }
 
 // ---------------------------------------------------------------- 1. dedup
 
-function dedup(c: Ctx): void {
+const byBlockId = (a: LocalTask, b: LocalTask): number => (a.blockId < b.blockId ? -1 : a.blockId > b.blockId ? 1 : 0);
+
+/**
+ * One block per task. The copy that holds more (children, notes) stays: the user's content is on it.
+ * The rest is decided by block id, which every device sees alike. Maps each dropped block to its keeper.
+ */
+function pickKeepers(tasks: LocalTask[]): Map<string, string> {
+  const kids = new Map<string, number>();
+  for (const t of tasks) if (t.parentBlockId) kids.set(t.parentBlockId, (kids.get(t.parentBlockId) ?? 0) + 1);
+  const weight = (t: LocalTask): number => t.notes.length + (kids.get(t.blockId) ?? 0);
   const groups = new Map<string, LocalTask[]>();
-  for (const t of c.input.local.tasks) {
-    if (t.todoistId) groups.set(t.todoistId, [...(groups.get(t.todoistId) ?? []), t]);
-  }
-  const dropped = new Set<string>();
+  for (const t of tasks) if (t.todoistId) groups.set(t.todoistId, [...(groups.get(t.todoistId) ?? []), t]);
+  const dropped = new Map<string, string>();
   for (const g of groups.values()) {
-    const sorted = [...g].sort((a, b) => (a.blockId < b.blockId ? -1 : a.blockId > b.blockId ? 1 : 0));
-    for (const t of sorted.slice(1)) {
-      dropped.add(t.blockId);
-      if (c.canPull) c.plan.intents.push({ kind: "delete", blockId: t.blockId });
+    const [keeper, ...rest] = [...g].sort((a, b) => weight(b) - weight(a) || byBlockId(a, b));
+    for (const t of rest) dropped.set(t.blockId, keeper.blockId);
+  }
+  return dropped;
+}
+
+/** What a dropped block holds moves under its keeper before the block goes: a delete takes the whole subtree. */
+function moveToKeeper(c: Ctx, dropped: Map<string, string>): void {
+  const all = c.input.local.tasks;
+  const byId = new Map(all.map((t) => [t.blockId, t]));
+  const above = (blockId: string, of: string): boolean => {
+    for (let b = byId.get(of)?.parentBlockId, n = 0; b && n < MAX_DEPTH; b = byId.get(b)?.parentBlockId, n++) if (b === blockId) return true;
+    return false;
+  };
+  for (const [loser, keeper] of dropped) {
+    const held = [...all.filter((t) => t.parentBlockId === loser && !dropped.has(t.blockId)).map((t) => t.blockId), ...(byId.get(loser)?.notes ?? [])];
+    for (const blockId of held) {
+      if (blockId !== keeper && !above(blockId, keeper)) c.plan.intents.push({ kind: "move", blockId, target: { toParent: keeper } });
     }
   }
-  c.tasks = c.input.local.tasks.filter((t) => !dropped.has(t.blockId));
+  for (const loser of dropped.keys()) c.plan.intents.push({ kind: "delete", blockId: loser });
+}
+
+function dedup(c: Ctx): void {
+  const dropped = pickKeepers(c.input.local.tasks);
+  if (c.canPull) moveToKeeper(c, dropped);
+  c.tasks = c.input.local.tasks.filter((t) => !dropped.has(t.blockId)).map((t) => (t.parentBlockId && dropped.has(t.parentBlockId) ? { ...t, parentBlockId: dropped.get(t.parentBlockId) as string } : t));
   for (const t of c.tasks) {
     c.byBlock.set(t.blockId, t);
     if (t.todoistId) {
@@ -208,6 +266,14 @@ function projectsToPages(c: Ctx): void {
   const byProject = new Map<string, LocalPage>();
   for (const pg of local.pages) if (pg.projectId && !byProject.has(pg.projectId)) byProject.set(pg.projectId, pg);
   const adopted = new Set<string>();
+  // A project link the host skipped: the page keeps its project, whatever its title says now.
+  const relinked = new Set<string>();
+  for (const l of c.input.relinks) {
+    const pg = l.key === "todoist-project-id" ? local.pages.find((x) => x.slug === l.slug) : undefined;
+    if (!pg || pg.projectId || pg.archived || byProject.has(l.id) || !remote.projects[l.id] || remote.projects[l.id].isDeleted) continue;
+    byProject.set(l.id, pg);
+    relinked.add(pg.slug);
+  }
 
   for (const p of Object.values(remote.projects)) {
     const linkedPage = byProject.get(p.id);
@@ -222,6 +288,10 @@ function projectsToPages(c: Ctx): void {
     if (linkedPage) {
       if (linkedPage.archived) continue;
       syncPage(c, linkedPage.slug, p.id);
+      if (relinked.has(linkedPage.slug)) {
+        adopted.add(linkedPage.slug);
+        c.plan.intents.push({ kind: "setPageProp", slug: linkedPage.slug, key: "todoist-project-id", value: p.id });
+      }
       renameProject(c, p, linkedPage, path);
       continue;
     }
@@ -270,6 +340,15 @@ function sections(c: Ctx): void {
     const blocks = local.sections.filter((s) => s.pageSlug === slug);
     const claimed = new Set<string>();
     for (const b of blocks) {
+      // A section link the host skipped: keep the section, whatever the header says now.
+      const again = b.sectionId ? undefined : c.input.relinks.find((l) => l.key === "todoist-section-id" && l.blockId === b.blockId)?.id;
+      if (again && remote.sections[again] && !remote.sections[again].isDeleted && !claimed.has(again)) {
+        c.sectionRef.set(b.blockId, again);
+        c.sectionBlock.set(again, b.blockId);
+        claimed.add(again);
+        c.plan.intents.push({ kind: "setProp", blockId: b.blockId, key: "todoist-section-id", value: again });
+        continue;
+      }
       if (!b.sectionId) continue;
       c.sectionRef.set(b.blockId, b.sectionId);
       c.sectionBlock.set(b.sectionId, b.blockId);
@@ -309,39 +388,84 @@ function unlinkedRemote(c: Ctx): RemoteTask[] {
   return Object.values(c.input.remote.tasks).filter((r) => {
     if (r.isDeleted || r.fields.state === "DONE" || c.links.has(r.id)) return false;
     const snap = c.input.snapshot[r.id];
+    if (c.canPush && c.input.deletedPulls.has(r.id)) return false;
     return !(snap && snap.blockId !== "") && c.projectSlug.has(r.placement.projectId);
   });
 }
 
-/** Unlinked block with the same content in the same page, one to one, in local order. */
+/** A link write the host skipped leaves the entry with its block: write the link again, whatever the user typed since. */
+function relinkTasks(c: Ctx): void {
+  const owner = new Map<string, string>();
+  for (const [id, e] of Object.entries(c.input.snapshot)) if (e.blockId !== "") owner.set(e.blockId, id);
+  for (const t of c.tasks) {
+    const id = owner.get(t.blockId);
+    const r = id ? c.input.remote.tasks[id] : undefined;
+    if (!id || !r || t.todoistId || c.links.has(id)) continue;
+    c.idOfBlock.set(t.blockId, id);
+    c.links.set(id, t);
+    // A task already deleted in Todoist is linked only so that its block follows it (see deletes).
+    if (r.isDeleted) continue;
+    c.adopted.add(id);
+    c.plan.intents.push({ kind: "setProp", blockId: t.blockId, key: "todoist-id", value: id });
+  }
+}
+
+const FIELDS_NO_CONTENT = ["state", "scheduled", "deadline", "repeat", "priority", "labels"] as const;
+
+/**
+ * Unlinked block with the same content in the same page, one to one: the one with the same fields first, then local order.
+ * Never a DONE block: a line of an old log is no completion of the open task that shares its words.
+ */
 function adoptTasks(c: Ctx): void {
+  relinkTasks(c);
   for (const r of unlinkedRemote(c)) {
     const slug = c.projectSlug.get(r.placement.projectId);
-    const t = c.tasks.find((x) => x.pageSlug === slug && !x.todoistId && !c.idOfBlock.has(x.blockId) && eq(x.fields.content, r.fields.content));
+    const same = c.tasks.filter((x) => x.pageSlug === slug && !x.todoistId && x.fields.state !== "DONE" && !c.idOfBlock.has(x.blockId) && eq(x.fields.content, r.fields.content));
+    const t = same.find((x) => FIELDS_NO_CONTENT.every((k) => norm(k, x.fields[k]) === norm(k, r.fields[k]))) ?? same[0];
     if (!t) continue;
     c.idOfBlock.set(t.blockId, r.id);
     c.links.set(r.id, t);
+    c.adopted.add(r.id);
     c.plan.intents.push({ kind: "setProp", blockId: t.blockId, key: "todoist-id", value: r.id });
   }
 }
 
-function pushTask(c: Ctx, id: string, m: MergeResult, r: RemoteTask): boolean {
+/** Returns the uuid of the close of a recurring task: the block goes back to TODO once Todoist took it. */
+function pushTask(c: Ctx, id: string, m: MergeResult, r: RemoteTask): string | null {
   const f = m.merged.fields;
   const stateMoved = m.pushFields.includes("state");
-  const reopening = stateMoved && f.state !== "DONE" && r.fields.state === "DONE";
+  // A recurring task is never reopened: its completed occurrence is undone in Todoist.
+  const reopening = stateMoved && f.state !== "DONE" && r.fields.state === "DONE" && !r.isRecurring;
   const closing = stateMoved && f.state === "DONE";
-  const args = contentArgs(f, c.input.config.doingLabel, r.fields);
-  if (reopening) emit(c, "item_uncomplete", id, { id });
+  const { due, ...args } = contentArgs(f, c.input.config.doingLabel, r.fields, r);
+  if (reopening) {
+    emit(c, "item_uncomplete", id, { id });
+    // A closed task keeps the doing label it had, out of sight: reopened to TODO it would read as DOING.
+    if (f.state === "TODO" && args.labels === undefined) args.labels = f.labels;
+  }
   if (Object.keys(args).length > 0) emit(c, "item_update", id, { id, ...args });
+  // Its own command: a text Todoist cannot read is refused alone and never blocks another edit.
+  if (due !== undefined) emit(c, "item_update", id, { id, due }, ":due");
+  let closeUuid: string | null = null;
   if (closing) {
-    emit(c, "item_close", id, { id });
+    closeUuid = emit(c, "item_close", id, { id });
     c.plan.counts.closed++;
   }
   if (m.pushPlacement) {
     const p = m.merged.placement;
     emit(c, "item_move", id, { id, ...(p.parentId ? { parent_id: p.parentId } : p.sectionId ? { section_id: p.sectionId } : { project_id: p.projectId }) });
   }
-  return closing && r.isRecurring;
+  return closing && r.isRecurring ? closeUuid : null;
+}
+
+/** What the commands of `pushTask` carry: the merged value of each pushed field, and the placement when it moved. */
+function recordPush(c: Ctx, id: string, blockId: string, m: MergeResult, r: RemoteTask): void {
+  if (m.pushFields.length === 0 && !m.pushPlacement) return;
+  const sent: Record<string, unknown> = {};
+  for (const k of m.pushFields) sent[k] = m.merged.fields[k];
+  const recurs = r.isRecurring || m.merged.fields.repeat !== null;
+  const closing = sent.state === "DONE" && recurs ? { closing: m.merged.fields.scheduled } : {};
+  c.plan.outbox.push({ kind: "push", id, blockId, fields: sent as Partial<TaskFields>, placement: m.pushPlacement ? m.merged.placement : null, ...closing });
 }
 
 function moveTarget(c: Ctx, p: Placement): MoveTarget | null {
@@ -359,26 +483,44 @@ function moveTarget(c: Ctx, p: Placement): MoveTarget | null {
 }
 
 /** Returns false when a placement move had to wait for a block that does not exist yet. */
-function pullTask(c: Ctx, t: LocalTask, m: MergeResult, resetToTodo: boolean): boolean {
+function pullTask(c: Ctx, t: LocalTask, m: MergeResult, closeUuid: string | null, pend: PendingPull): boolean {
   const f = m.merged.fields;
-  const dirty = m.pullFields.some((k) => k === "content" || k === "state");
-  if (dirty || resetToTodo) {
-    c.plan.intents.push({ kind: "edit", blockId: t.blockId, text: blockText(resetToTodo ? "TODO" : f.state, f.content) });
+  const pullContent = m.pullFields.includes("content");
+  const pullState = m.pullFields.includes("state") || closeUuid !== null;
+  if (pullContent || pullState) {
+    const state = closeUuid !== null ? "TODO" : f.state;
+    const ifFailed = closeUuid !== null ? { ifFailed: { uuid: closeUuid, text: blockText(f.state, f.content) } } : {};
+    c.plan.intents.push({ kind: "edit", blockId: t.blockId, text: blockText(state, f.content), ...ifFailed });
+    // Only what was pulled: the other half of the text is the block's own value, and a rejection must not undo its base.
+    if (pullContent) pend.fields.content = f.content;
+    if (pullState) pend.fields.state = state;
   }
   const props = fieldProps(f);
   for (const k of m.pullFields) {
     if (k === "content" || k === "state") continue;
     c.plan.intents.push({ kind: "setProp", blockId: t.blockId, key: k, value: props[k] ?? null });
+    (pend.fields as Record<string, unknown>)[k] = f[k];
   }
   if (!m.pullPlacement) return true;
   const target = moveTarget(c, m.merged.placement);
   if (!target) return false;
   c.plan.intents.push({ kind: "move", blockId: t.blockId, target });
+  pend.move = target;
   return true;
 }
 
-function linkedTasks(c: Ctx): void {
+interface Linked {
+  id: string;
+  t: LocalTask;
+  r: RemoteTask;
+  base: SnapshotEntry | null;
+  local: { fields: TaskFields; placement: Placement };
+  m: MergeResult;
+}
+
+function mergeLinked(c: Ctx): Linked[] {
   const { remote, snapshot, localEdits, config } = c.input;
+  const out: Linked[] = [];
   for (const [id, t] of c.links) {
     const r = remote.tasks[id];
     if (!r || r.isDeleted || !c.pageProject.has(t.pageSlug)) continue;
@@ -391,21 +533,104 @@ function linkedTasks(c: Ctx): void {
       remote: { fields: r.fields, placement: r.placement, updatedAt: r.updatedAt },
       localEditedAt: localEdits[t.blockId] ?? null,
       direction: config.direction,
+      recurring: r.isRecurring,
+      baseUnseen: base?.updatedAt === "",
     });
     c.plan.conflicts.push(...m.conflicts);
-    const before = c.rest.length + c.plan.intents.length;
-    const recurringClosed = pushTask(c, id, m, r);
-    const reset = recurringClosed && c.canPull;
-    const placed = pullTask(c, t, m, reset);
-    if (c.rest.length + c.plan.intents.length > before) c.plan.counts.updated++;
-    const fields: TaskFields = reset ? { ...m.merged.fields, state: "TODO" } : m.merged.fields;
-    c.plan.snapshot[id] = {
-      blockId: t.blockId,
-      fields,
-      placement: placed ? m.merged.placement : (base?.placement ?? local.placement),
-      updatedAt: r.updatedAt,
-    };
+    if (m.completionNotSent) c.plan.counts.notSent++;
+    if (c.canPull && underDeadParent(c, t)) m.pullPlacement = true;
+    out.push({ id, t, r, base, local, m });
   }
+  return out;
+}
+
+/** The parent of each task once every merged placement is applied; tasks without a block keep Todoist's. */
+function parentMap(c: Ctx, items: Linked[]): (id: string) => string | null {
+  const byId = new Map(items.map((x) => [x.id, x]));
+  return (id) => {
+    const x = byId.get(id);
+    return x ? x.m.merged.placement.parentId : (c.input.remote.tasks[id]?.placement.parentId ?? null);
+  };
+}
+
+const MAX_DEPTH = 1000;
+
+function onCycle(ids: string[], parentOf: (id: string) => string | null): string[] {
+  return ids.filter((id) => {
+    let p = parentOf(id);
+    for (let n = 0; p && n < MAX_DEPTH; p = parentOf(p), n++) if (p === id) return true;
+    return false;
+  });
+}
+
+/**
+ * Todoist rejects a move that closes a cycle, and so does the host. A cycle can only come from a
+ * placement this run pushes (Todoist's own tree has none): the pushed placement with the greatest id
+ * gives way to Todoist's, until the merged tree has no cycle.
+ */
+function breakCycles(c: Ctx, items: Linked[]): void {
+  const parentOf = parentMap(c, items);
+  const ids = items.map((x) => x.id);
+  for (let n = 0; n < items.length; n++) {
+    const pushed = onCycle(ids, parentOf).flatMap((id) => items.filter((x) => x.id === id && x.m.pushPlacement));
+    const x = pushed.sort((a, b) => (a.id < b.id ? 1 : -1))[0];
+    if (!x) return;
+    x.m.merged = { ...x.m.merged, placement: x.r.placement };
+    x.m.pushPlacement = false;
+    x.m.pullPlacement = c.canPull && norm("placement", x.r.placement) !== norm("placement", x.local.placement);
+  }
+}
+
+/** A move into a parent waits for the parent to be where it goes: the shallowest of the final tree first. */
+function sortMoves<T>(xs: T[], isMove: (x: T) => boolean, depth: (x: T) => number): T[] {
+  const slots = xs.flatMap((x, i) => (isMove(x) ? [i] : []));
+  const sorted = slots.map((i) => xs[i]).sort((a, b) => depth(a) - depth(b));
+  const out = [...xs];
+  slots.forEach((i, k) => (out[i] = sorted[k]));
+  return out;
+}
+
+function orderMoves(c: Ctx, items: Linked[]): void {
+  const parentOf = parentMap(c, items);
+  const depthOf = (id: string): number => {
+    let d = 0;
+    for (let p = parentOf(id); p && d < MAX_DEPTH; p = parentOf(p)) d++;
+    return d;
+  };
+  const byBlock = new Map(items.map((x) => [x.t.blockId, x.id]));
+  c.rest = sortMoves(c.rest, (x) => x.type === "item_move", (x) => depthOf(c.plan.commandOwners[x.uuid]));
+  c.plan.intents = sortMoves(c.plan.intents, (i) => i.kind === "move" && byBlock.has(i.blockId), (i) => depthOf(byBlock.get((i as { blockId: string }).blockId) as string));
+}
+
+function applyLinked(c: Ctx, x: Linked): void {
+  const { id, t, r, base, local, m } = x;
+  const before = c.rest.length + c.plan.intents.length;
+  const closeUuid = pushTask(c, id, m, r);
+  recordPush(c, id, t.blockId, m, r);
+  const reset = closeUuid !== null;
+  // A DONE the run did not send (Todoist already moved on) is counted: if the host skips the reset, the base must not forget it.
+  const counted = base && r.isRecurring && local.fields.state === "DONE" && m.merged.fields.state !== "DONE";
+  // A close of a task with no date in the base: the base takes the date that was closed, or it could not tell the next one apart.
+  const dated = base && reset && base.fields.scheduled === null ? { ...base, fields: { ...base.fields, scheduled: r.fields.scheduled } } : base;
+  const prev = counted ? { ...base, fields: { ...base.fields, state: "DONE" as const } } : dated;
+  const pend: PendingPull = { id, blockId: t.blockId, prev, link: c.adopted.has(id), fields: {}, move: null };
+  const placed = pullTask(c, t, m, closeUuid, pend);
+  if (pend.link || pend.move || Object.keys(pend.fields).length > 0) c.plan.pending.push(pend);
+  if (c.rest.length + c.plan.intents.length > before) c.plan.counts.updated++;
+  const fields: TaskFields = reset ? { ...m.merged.fields, state: "TODO" } : m.merged.fields;
+  c.plan.snapshot[id] = {
+    blockId: t.blockId,
+    fields,
+    placement: placed ? m.merged.placement : (base?.placement ?? local.placement),
+    updatedAt: r.updatedAt,
+  };
+}
+
+function linkedTasks(c: Ctx): void {
+  const items = mergeLinked(c);
+  breakCycles(c, items);
+  for (const x of items) applyLinked(c, x);
+  orderMoves(c, items);
 }
 
 // ---------------------------------------------------------------- 5. remote-only tasks
@@ -440,6 +665,7 @@ function remoteOnlyTasks(c: Ctx): void {
       else if (sectionBlock) add(blockTrees, sectionBlock, node);
       else add(pageTrees, c.projectSlug.get(projectId) as string, node);
       c.plan.snapshot[r.id] = { blockId: "", fields: r.fields, placement: r.placement, updatedAt: r.updatedAt };
+      c.plan.pulled.push(r.id);
       c.plan.counts.created++;
     }
     for (const s of c.newSections.values()) add(pageTrees, s.slug, s.node);
@@ -457,11 +683,19 @@ function remoteOnlyTasks(c: Ctx): void {
 
 // ---------------------------------------------------------------- 6. local-only tasks
 
+/** The block, or a block above it, is waiting for a task that Todoist already created. */
+function underHeld(c: Ctx, t: LocalTask): boolean {
+  for (let b: LocalTask | undefined = t, n = 0; b && n < 100; b = b.parentBlockId ? c.byBlock.get(b.parentBlockId) : undefined, n++) {
+    if (c.input.heldAdds.has(b.blockId)) return true;
+  }
+  return false;
+}
+
 function localOnlyTasks(c: Ctx): void {
   if (!c.canPush) return;
   const doing = c.input.config.doingLabel;
   const fresh = c.tasks
-    .filter((t) => !t.todoistId && !c.idOfBlock.has(t.blockId) && c.pageProject.has(t.pageSlug))
+    .filter((t) => !t.todoistId && !c.idOfBlock.has(t.blockId) && c.pageProject.has(t.pageSlug) && !underHeld(c, t))
     .sort((a, b) => a.depth - b.depth);
   for (const t of fresh) {
     const temp = tempItem(t.blockId);
@@ -478,16 +712,35 @@ function localOnlyTasks(c: Ctx): void {
       c.plan.counts.closed++;
     }
     c.plan.snapshot[temp] = { blockId: t.blockId, fields: t.fields, placement: pl, updatedAt: "" };
+    c.plan.pending.push({ id: temp, blockId: t.blockId, prev: null, link: true, fields: {}, move: null });
+    c.plan.outbox.push({ kind: "add", id: temp, blockId: t.blockId, fields: t.fields, placement: pl });
     c.plan.counts.created++;
   }
 }
 
 // ---------------------------------------------------------------- 7. deletes
 
+/** Deleting a block takes its subtree along: a child or a note that is not itself deleted moves out first, to where its parent sat. */
+function rescueChildren(c: Ctx, dying: Set<string>): void {
+  const survivor = (blockId: string): MoveTarget => {
+    let b = c.byBlock.get(blockId) as LocalTask;
+    while (b.parentBlockId && dying.has(b.parentBlockId) && c.byBlock.has(b.parentBlockId)) b = c.byBlock.get(b.parentBlockId) as LocalTask;
+    return b.parentBlockId ? { toParent: b.parentBlockId } : b.sectionBlockId ? { toParent: b.sectionBlockId } : { toPage: b.pageSlug };
+  };
+  const moving = new Set(c.plan.intents.flatMap((i) => (i.kind === "move" ? [i.blockId] : [])));
+  for (const id of dying) {
+    for (const note of c.byBlock.get(id)?.notes ?? []) if (!moving.has(note)) c.plan.intents.push({ kind: "move", blockId: note, target: survivor(id) });
+  }
+  for (const t of c.tasks) {
+    if (!t.parentBlockId || !dying.has(t.parentBlockId) || dying.has(t.blockId) || moving.has(t.blockId)) continue;
+    c.plan.intents.push({ kind: "move", blockId: t.blockId, target: survivor(t.parentBlockId) });
+  }
+}
+
 function deletes(c: Ctx): void {
-  const { snapshot, remote, missingBlocks, offScopeBlocks, config } = c.input;
+  const { snapshot, remote, missingBlocks, config } = c.input;
   const real: { id: string; blockId: string }[] = [];
-  const todoist: string[] = [];
+  let todoist: string[] = [];
   for (const [id, entry] of Object.entries(snapshot)) {
     const r = remote.tasks[id];
     if (!r) continue;
@@ -496,15 +749,37 @@ function deletes(c: Ctx): void {
       const block = c.links.get(id);
       if (block) real.push({ id, blockId: block.blockId });
       else delete c.plan.snapshot[id]; // block already gone
-    } else if (c.canPush && entry.blockId !== "" && (missingBlocks.has(entry.blockId) || offScopeBlocks.has(entry.blockId))) {
+    } else if (c.canPush && entry.blockId !== "" && missingBlocks.has(entry.blockId) && !c.links.has(id)) {
       todoist.push(id);
     }
+  }
+  if (c.canPush) {
+    for (const id of c.input.deletedPulls) if (remote.tasks[id] && !remote.tasks[id].isDeleted && !c.links.has(id)) todoist.push(id);
+  }
+  // Only the user, in Todoist, ends a recurrence: its task stays, and the entry with it (the task is not pulled again).
+  // One that was left alone before stays so after the repeat is turned off: the user never asked for that delete.
+  const kept = (id: string): boolean => remote.tasks[id]?.isRecurring === true || c.input.recurringKept.includes(id);
+  c.plan.recurringKept = [...new Set(todoist.filter(kept))];
+  for (const id of c.plan.recurringKept) {
+    // A pulled task whose block was deleted waits for a block that never comes: say where it went, so no run looks for it again.
+    const e = c.plan.snapshot[id];
+    if (e?.blockId === "") c.plan.snapshot[id] = { ...e, blockId: TRASHED_PREFIX + id };
+  }
+  todoist = todoist.filter((id) => !kept(id));
+  // A host that reports skipped writes puts the entry of a skipped delete back (see pending.ts), so a
+  // block with no entry that holds a dead id is one the user restored: it stays. A host that cannot say
+  // (no ctx.writes, ledger overflow) can only mirror the delete again.
+  if (c.canPull && c.input.retryDeletes) {
+    for (const [id, block] of c.links) if (!snapshot[id] && remote.tasks[id]?.isDeleted) real.push({ id, blockId: block.blockId });
   }
   if (real.length > config.deleteLimit) {
     c.plan.skippedDeletes.outl = real.length;
   } else {
+    rescueChildren(c, new Set(real.map((o) => o.blockId)));
     for (const o of real) {
       c.plan.intents.push({ kind: "delete", blockId: o.blockId });
+      // The host may skip the delete: the entry comes back, and the delete is tried again.
+      if (snapshot[o.id]) c.plan.pending.push({ id: o.id, blockId: o.blockId, prev: snapshot[o.id], link: false, fields: {}, move: null, deleted: true });
       delete c.plan.snapshot[o.id];
       c.plan.counts.deleted++;
     }
@@ -520,6 +795,16 @@ function deletes(c: Ctx): void {
   }
 }
 
+/** The outbox outlives the run: a temp id means nothing to the next one. */
+function markTemps(c: Ctx): void {
+  const temps = new Set(c.creates.flatMap((x) => (x.temp_id ? [x.temp_id] : [])));
+  const ref = (id: string | null): string | null => (id !== null && temps.has(id) ? TEMP_REF : id);
+  c.plan.outbox = c.plan.outbox.map((e): OutboxEntry => {
+    const p = e.placement;
+    return p ? { ...e, placement: { projectId: ref(p.projectId) as string, sectionId: ref(p.sectionId), parentId: ref(p.parentId) } } : e;
+  });
+}
+
 // ---------------------------------------------------------------- entry
 
 export function planSync(input: PlanInput): SyncPlan {
@@ -533,5 +818,6 @@ export function planSync(input: PlanInput): SyncPlan {
   localOnlyTasks(c);
   deletes(c);
   c.plan.commands = [...c.creates, ...c.rest];
+  markTemps(c);
   return c.plan;
 }

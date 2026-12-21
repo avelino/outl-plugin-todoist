@@ -9,7 +9,7 @@ export interface TodoistItem {
   parent_id?: string | null;
   labels?: string[];
   priority?: number; // 1 = default ... 4 = most urgent (UI p1)
-  due?: { date: string; is_recurring?: boolean; string?: string } | null;
+  due?: { date: string; is_recurring?: boolean; string?: string; lang?: string | null; timezone?: string | null } | null;
   deadline?: { date: string } | null;
   checked: boolean;
   is_deleted?: boolean;
@@ -69,6 +69,7 @@ export function remoteTaskFromItem(item: TodoistItem, doingLabel: string): Remot
     updatedAt: item.updated_at ?? "",
     isRecurring: recurring,
     isDeleted: item.is_deleted === true,
+    ...(item.due ? { due: { string: item.due.string ?? null, lang: item.due.lang ?? null, timezone: item.due.timezone ?? null } } : {}),
   };
 }
 
@@ -99,6 +100,22 @@ function dueArg(f: TaskFields): Record<string, unknown> | null {
   return { date: withSeconds(f.scheduled as string) };
 }
 
+/**
+ * The due of a task Todoist already holds as recurring. A date alone would end the recurrence, and
+ * Todoist reads a date that comes without its language or timezone in the user's own, so both go back.
+ * Text changed: the text alone (Todoist parses it and refuses what it cannot read, the old recurrence
+ * stays). No text to send: no due at all.
+ */
+function recurringDueArg(f: TaskFields, prev: TaskFields, r: RemoteTask): Record<string, unknown> | undefined {
+  if (!f.repeat) return undefined;
+  const keep: Record<string, unknown> = {};
+  if (r.due?.lang) keep.lang = r.due.lang;
+  if (r.due?.timezone) keep.timezone = r.due.timezone;
+  if (f.repeat !== prev.repeat) return { string: f.repeat, ...keep };
+  if (f.scheduled === prev.scheduled || !f.scheduled) return undefined;
+  return { string: f.repeat, date: withSeconds(f.scheduled), is_recurring: true, ...keep };
+}
+
 function labelsArg(f: TaskFields, doingLabel: string): string[] {
   return f.state === "DOING" && !f.labels.includes(doingLabel) ? [...f.labels, doingLabel] : f.labels;
 }
@@ -106,17 +123,23 @@ function labelsArg(f: TaskFields, doingLabel: string): string[] {
 /**
  * Args for item_add (prev null: every key, `due` only when set) or item_update
  * (only keys that differ from prev). TODO/DOING <-> DONE is item_close/item_uncomplete,
- * not expressed here: state only decides the doing label.
+ * not expressed here: state only decides the doing label. `remote`: the task as Todoist holds it, for
+ * the due of one that already recurs.
  */
-export function contentArgs(fields: TaskFields, doingLabel: string, prev: TaskFields | null): Record<string, unknown> {
+export function contentArgs(fields: TaskFields, doingLabel: string, prev: TaskFields | null, remote?: RemoteTask): Record<string, unknown> {
   const out: Record<string, unknown> = {};
-  const due = dueArg(fields);
   const deadline = fields.deadline ? { date: fields.deadline } : null;
   const labels = labelsArg(fields, doingLabel);
   const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
 
   if (!prev || fields.content !== prev.content) out.content = fields.content;
-  if (!prev ? due !== null : !same(due, dueArg(prev))) out.due = due;
+  if (prev && remote?.isRecurring) {
+    const due = recurringDueArg(fields, prev, remote);
+    if (due) out.due = due;
+  } else {
+    const due = dueArg(fields);
+    if (!prev ? due !== null : !same(due, dueArg(prev))) out.due = due;
+  }
   if (!prev || fields.priority !== prev.priority) out.priority = priorityToApi(fields.priority);
   if (!prev || !same(labels, labelsArg(prev, doingLabel))) out.labels = labels;
   if (!prev || fields.deadline !== prev.deadline) out.deadline = deadline;

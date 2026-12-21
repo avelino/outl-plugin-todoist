@@ -50,6 +50,43 @@ describe("planSync", () => {
     expect(plan.snapshot.t1.blockId).toBe("b1");
   });
 
+  test("adoption pairs same-content blocks by their fields before their order", () => {
+    const plan = planSync(
+      input({
+        tasks: [task({ blockId: "b1", fields: { content: "leite", priority: 1 } }), task({ blockId: "b2", fields: { content: "leite", priority: 4 } })],
+        rtasks: [rtask({ id: "t1", fields: { content: "leite", priority: 4 } })],
+      }),
+    );
+    expect(plan.intents).toContainEqual({ kind: "setProp", blockId: "b2", key: "todoist-id", value: "t1" });
+    expect(plan.intents).not.toContainEqual({ kind: "setProp", blockId: "b1", key: "todoist-id", value: "t1" });
+  });
+
+  test("a DONE block is never linked by text to an open task", () => {
+    for (const isRecurring of [true, false]) {
+      const plan = planSync(
+        input({
+          tasks: [task({ blockId: "b1", fields: { content: "leite", state: "DONE" } })],
+          rtasks: [rtask({ fields: { content: "leite", scheduled: "2026-12-21", repeat: isRecurring ? "every day" : null }, isRecurring })],
+        }),
+      );
+      expect(plan.intents).not.toContainEqual({ kind: "setProp", blockId: "b1", key: "todoist-id", value: "t1" });
+      expect(plan.snapshot.t1.blockId).toBe("");
+      expect(types(plan)).not.toContain("item_close:t1");
+      expect(plan.commands.filter((c) => c.args.id === "t1")).toEqual([]);
+    }
+  });
+
+  test("untick of a recurring task Todoist holds as done never reopens it", () => {
+    const plan = planSync(
+      input({
+        tasks: [task({ blockId: "b1", todoistId: "t1", fields: { state: "TODO", scheduled: "2026-12-21", repeat: "every day" } })],
+        rtasks: [rtask({ isRecurring: true, fields: { state: "DONE", scheduled: "2026-12-21", repeat: "every day" } })],
+        snapshot: { t1: snap({ fields: { state: "DONE", scheduled: "2026-12-21", repeat: "every day" } }) },
+      }),
+    );
+    expect(plan.commands.map((c) => c.type)).not.toContain("item_uncomplete");
+  });
+
   test("skips all deletes on a side above deleteLimit", () => {
     const plan = planSync(
       input({
@@ -131,6 +168,65 @@ describe("planSync", () => {
     expect(appends.map((a) => (a.kind === "appendToBlock" ? a.blockId : ""))).toEqual(["b1", "s-b1"]);
   });
 
+  describe("a block linked to a task Todoist no longer lists is not a parent", () => {
+    const zombie = task({ blockId: "b1", todoistId: "gone", fields: { content: "pai" } });
+
+    test("a new child goes to the project", () => {
+      const plan = planSync(input({ tasks: [zombie, task({ blockId: "b2", parentBlockId: "b1", depth: 1, fields: { content: "filho" } })] }));
+      expect(plan.commands.map((c) => c.args)).toEqual([{ content: "filho", priority: 1, labels: [], deadline: null, project_id: "p1" }]);
+    });
+
+    test("a new child goes to the section of the zombie's section block", () => {
+      const sec = section({ blockId: "s-b1", sectionId: "s1" });
+      const plan = planSync(
+        input({
+          sections: [sec],
+          rsections: [rsection()],
+          tasks: [zombie, task({ blockId: "b2", parentBlockId: "b1", sectionBlockId: "s-b1", depth: 1, fields: { content: "filho" } })],
+        }),
+      );
+      expect(plan.commands[0].args).toMatchObject({ section_id: "s1", project_id: "p1" });
+      expect(plan.commands[0].args.parent_id).toBeUndefined();
+    });
+
+    test("a deleted parent is no parent either", () => {
+      const plan = planSync(
+        input({
+          tasks: [zombie, task({ blockId: "b2", parentBlockId: "b1", depth: 1, fields: { content: "filho" } })],
+          rtasks: [rtask({ id: "gone", isDeleted: true })],
+        }),
+      );
+      expect(plan.commands.filter((c) => c.type === "item_add").map((c) => c.args.parent_id)).toEqual([undefined]);
+    });
+
+    test("a linked child under it is moved out of it, once", () => {
+      const o = {
+        tasks: [zombie, task({ blockId: "b2", todoistId: "t2", parentBlockId: "b1", depth: 1 })],
+        rtasks: [rtask({ id: "t2" })],
+        snapshot: { t2: snap({ blockId: "b2" }) },
+      };
+      const first = planSync(input(o));
+      expect(first.commands).toEqual([]);
+      expect(first.intents).toEqual([{ kind: "move", blockId: "b2", target: { toPage: "todoist-casa" } }]);
+      const after = planSync(input({ ...o, tasks: [zombie, task({ blockId: "b2", todoistId: "t2" })], snapshot: first.snapshot }));
+      expect(after.commands).toEqual([]);
+      expect(after.intents).toEqual([]);
+    });
+
+    test("push-only never moves a block", () => {
+      const plan = planSync(
+        input({
+          config: { direction: "push" },
+          tasks: [zombie, task({ blockId: "b2", todoistId: "t2", parentBlockId: "b1", depth: 1 })],
+          rtasks: [rtask({ id: "t2" })],
+          snapshot: { t2: snap({ blockId: "b2" }) },
+        }),
+      );
+      expect(plan.intents).toEqual([]);
+      expect(plan.commands).toEqual([]);
+    });
+  });
+
   test("item_add for a new local task with parent temp id", () => {
     const plan = planSync(
       input({
@@ -179,7 +275,7 @@ describe("planSync", () => {
     expect(plan.intents).toContainEqual({ kind: "setPropFromTemp", blockId: "s-b1", key: "todoist-section-id", tempId: temp });
   });
 
-  test("close on recurring resets block to TODO", () => {
+  test("close on recurring resets block to TODO, and keeps DONE if the close is refused", () => {
     const plan = planSync(
       input({
         tasks: [task({ todoistId: "t1", fields: { content: "regar", state: "DONE", scheduled: "2026-01-02" } })],
@@ -188,12 +284,12 @@ describe("planSync", () => {
       }),
     );
     expect(types(plan)).toEqual(["item_close"]);
-    expect(plan.intents).toEqual([{ kind: "edit", blockId: "b1", text: "TODO regar" }]);
+    expect(plan.intents).toEqual([{ kind: "edit", blockId: "b1", text: "TODO regar", ifFailed: { uuid: plan.commands[0].uuid, text: "DONE regar" } }]);
     expect(plan.snapshot.t1.fields.state).toBe("TODO");
     expect(plan.counts.closed).toBe(1);
   });
 
-  test("push direction does not reset a recurring block nor delete duplicates", () => {
+  test("push direction resets a recurring block too, and does not delete duplicates", () => {
     const plan = planSync(
       input({
         config: { direction: "push" },
@@ -206,8 +302,87 @@ describe("planSync", () => {
       }),
     );
     expect(types(plan)).toEqual(["item_close"]);
-    expect(plan.intents).toEqual([]);
-    expect(plan.snapshot.t1.fields.state).toBe("DONE");
+    expect(plan.intents).toEqual([{ kind: "edit", blockId: "b1", text: "TODO regar", ifFailed: { uuid: plan.commands[0].uuid, text: "DONE regar" } }]);
+  });
+
+  const recurringDone = (o: { direction?: "both" | "push"; base?: object; remote?: object } = {}) =>
+    planSync(
+      input({
+        config: { direction: o.direction ?? "both" },
+        tasks: [task({ todoistId: "t1", fields: { content: "regar", state: "DONE", repeat: "every day", scheduled: "2026-01-02" } })],
+        rtasks: [rtask({ isRecurring: true, fields: { content: "regar", repeat: "every day", scheduled: "2026-01-02", ...o.remote } })],
+        snapshot: { t1: snap({ fields: { content: "regar", repeat: "every day", scheduled: "2026-01-02", ...o.base } }) },
+      }),
+    );
+
+  test("a DONE block of a recurring task whose date Todoist moved: no close, block back to TODO with the new date (F1)", () => {
+    for (const direction of ["both", "push"] as const) {
+      const plan = recurringDone({ direction, base: { state: "DONE" }, remote: { scheduled: "2026-01-03" } });
+      expect(plan.commands).toEqual([]);
+      expect(plan.intents).toContainEqual({ kind: "edit", blockId: "b1", text: "TODO regar" });
+      expect(plan.intents).toContainEqual({ kind: "setProp", blockId: "b1", key: "scheduled", value: "[[2026-01-03]]" });
+      expect(plan.snapshot.t1.fields).toMatchObject({ state: "TODO", scheduled: "2026-01-03" });
+      expect(plan.counts.notSent).toBe(0);
+    }
+  });
+
+  test("a tick Todoist's reschedule overtook is counted, not sent", () => {
+    const plan = recurringDone({ remote: { scheduled: "2026-01-03" } });
+    expect(plan.commands).toEqual([]);
+    expect(plan.intents).toContainEqual({ kind: "edit", blockId: "b1", text: "TODO regar" });
+    expect(plan.counts.notSent).toBe(1);
+  });
+
+  test("a reset the host may skip falls back to a base that already counts the DONE: the next run must not close it", () => {
+    for (const base of [{ state: "DONE" as const }, {}]) {
+      const plan = recurringDone({ remote: { scheduled: "2026-01-03" }, base });
+      expect(plan.pending).toHaveLength(1);
+      expect(plan.pending[0].prev?.fields).toMatchObject({ state: "DONE", scheduled: "2026-01-02" });
+    }
+  });
+
+  test("a reset after the run's own close falls back to the base as it was", () => {
+    const plan = recurringDone();
+    expect(plan.pending[0].prev?.fields.state).toBe("TODO");
+  });
+
+  test("push: a recurring task made recurring in Todoist pulls its repeat, sends nothing (F2)", () => {
+    const plan = planSync(
+      input({
+        config: { direction: "push" },
+        tasks: [task({ todoistId: "t1", fields: { content: "regar", scheduled: "2026-01-02" } })],
+        rtasks: [rtask({ isRecurring: true, fields: { content: "regar", repeat: "every day", scheduled: "2026-01-02" } })],
+        snapshot: { t1: snap({ fields: { content: "regar", scheduled: "2026-01-02" } }) },
+      }),
+    );
+    expect(plan.commands).toEqual([]);
+    expect(plan.intents).toEqual([{ kind: "setProp", blockId: "b1", key: "repeat", value: "every day" }]);
+  });
+
+  test("a recurring task is never deleted by the plugin: block gone, or a trashed pulled block", () => {
+    const gone = planSync(
+      input({
+        rtasks: [rtask({ isRecurring: true, fields: { repeat: "every day" } }), rtask({ id: "t2" })],
+        snapshot: { t1: snap({ blockId: "b9", fields: { repeat: "every day" } }), t2: snap({ blockId: "b8" }) },
+        missingBlocks: ["b9", "b8"],
+      }),
+    );
+    expect(gone.commands.map((c) => [c.type, c.args.id])).toEqual([["item_delete", "t2"]]);
+    expect(gone.snapshot.t1).toBeDefined();
+    expect(gone.recurringKept).toEqual(["t1"]);
+    expect(gone.intents.filter((i) => i.kind === "appendToPage")).toEqual([]);
+
+    const pulled = planSync(
+      input({
+        rtasks: [rtask({ isRecurring: true, fields: { repeat: "every day" } })],
+        snapshot: { t1: snap({ blockId: "" }) },
+        deletedPulls: ["t1"],
+      }),
+    );
+    expect(pulled.commands).toEqual([]);
+    expect(pulled.recurringKept).toEqual(["t1"]);
+    expect(pulled.snapshot.t1).toBeDefined();
+    expect(kinds(pulled)).not.toContain("appendToPage");
   });
 
   test("closes a plain task and reopens with the doing label", () => {
@@ -226,6 +401,18 @@ describe("planSync", () => {
     );
     expect(types(reopened)).toEqual(["item_uncomplete", "item_update"]);
     expect(reopened.commands[1].args).toMatchObject({ id: "t1", labels: ["doing"] });
+  });
+
+  test("reopening to TODO also sends the labels: a closed task may still carry the doing label", () => {
+    const reopened = planSync(
+      input({
+        tasks: [task({ todoistId: "t1", fields: { state: "TODO", labels: ["x"] } })],
+        rtasks: [rtask({ fields: { state: "DONE", labels: ["x"] } })],
+        snapshot: { t1: snap({ fields: { state: "DONE", labels: ["x"] } }) },
+      }),
+    );
+    expect(types(reopened)).toEqual(["item_uncomplete", "item_update"]);
+    expect(reopened.commands[1].args).toEqual({ id: "t1", labels: ["x"] });
   });
 
   test("pushes content and placement, pulls fields into the block", () => {
@@ -284,33 +471,6 @@ describe("planSync", () => {
     expect(types(plan)).toEqual(["item_update"]);
   });
 
-  test("push: a recurring close still updates the snapshot but emits no reset edit", () => {
-    const plan = planSync(
-      input({
-        config: { direction: "push" },
-        tasks: [task({ todoistId: "t1", fields: { content: "regar", state: "DONE", scheduled: "2026-01-02" } })],
-        rtasks: [rtask({ isRecurring: true, fields: { content: "regar", scheduled: "2026-01-02" } })],
-        snapshot: { t1: snap({ fields: { content: "regar", scheduled: "2026-01-02" } }) },
-      }),
-    );
-    expect(types(plan)).toEqual(["item_close"]);
-    expect(plan.intents).toEqual([]);
-    expect(plan.snapshot.t1.fields.state).toBe("DONE");
-  });
-
-  test("both: a recurring close resets the block to TODO", () => {
-    const plan = planSync(
-      input({
-        tasks: [task({ todoistId: "t1", fields: { content: "regar", state: "DONE", scheduled: "2026-01-02" } })],
-        rtasks: [rtask({ isRecurring: true, fields: { content: "regar", scheduled: "2026-01-02" } })],
-        snapshot: { t1: snap({ fields: { content: "regar", scheduled: "2026-01-02" } }) },
-      }),
-    );
-    expect(types(plan)).toEqual(["item_close"]);
-    expect(plan.intents).toContainEqual({ kind: "edit", blockId: "b1", text: "TODO regar" });
-    expect(plan.snapshot.t1.fields.state).toBe("TODO");
-  });
-
   test("push: duplicate blocks are not deleted; both: they are", () => {
     const dup = {
       tasks: [task({ blockId: "b2", todoistId: "t1" }), task({ blockId: "b1", todoistId: "t1" })],
@@ -363,7 +523,7 @@ describe("planSync", () => {
         ],
         rtasks: [rtask({ fields: { content: "remoto", state: "DONE" } }), rtask({ id: "t3" })],
         snapshot: { t1: snap(), t3: snap({ blockId: "b3" }) },
-        offScopeBlocks: ["b3"],
+        missingBlocks: ["b3"],
         localEdits: { b1: Date.parse("2030-01-01") },
         projectNames: { p1: "Outro" },
       }),
@@ -385,13 +545,21 @@ describe("planSync", () => {
     expect(plan.commands).toEqual([]);
   });
 
-  test("moved off namespace deletes in todoist", () => {
-    const plan = planSync(input({ rtasks: [rtask()], snapshot: { t1: snap({ blockId: "b9" }) }, offScopeBlocks: ["b9"] }));
+  test("a block gone from the workspace deletes in todoist", () => {
+    const plan = planSync(input({ rtasks: [rtask()], snapshot: { t1: snap({ blockId: "b9" }) }, missingBlocks: ["b9"] }));
     expect(plan.commands).toEqual([
       { type: "item_delete", uuid: stableUuid("run1:item_delete:t1"), args: { id: "t1" } },
     ]);
     expect(plan.snapshot.t1).toBeUndefined();
     expect(plan.counts.deleted).toBe(1);
+  });
+
+  test("another live block holding the id keeps the task: no delete", () => {
+    const plan = planSync(
+      input({ tasks: [task({ blockId: "b1", todoistId: "t1" })], rtasks: [rtask()], snapshot: { t1: snap({ blockId: "b9" }) }, missingBlocks: ["b9"] }),
+    );
+    expect(plan.commands).toEqual([]);
+    expect(plan.snapshot.t1.blockId).toBe("b1");
   });
 
   test("deletes the block when the task is gone from todoist", () => {
@@ -430,3 +598,159 @@ describe("planSync", () => {
     expect(same.commands).toEqual([]);
   });
 });
+
+describe("a pulled task whose block the user deleted", () => {
+  const waiting = { t1: snap({ blockId: "" }) };
+  const plan = (o: Parameters<typeof input>[0] = {}) =>
+    planSync(input({ rtasks: [rtask()], snapshot: waiting, deletedPulls: ["t1"], ...o }));
+
+  test("is deleted in Todoist and not pulled again", () => {
+    const p = plan();
+    expect(p.commands.map((c) => [c.type, c.args])).toEqual([["item_delete", { id: "t1" }]]);
+    expect(p.intents.filter((i) => i.kind === "appendToPage")).toEqual([]);
+    expect(p.snapshot).toEqual({});
+    expect(p.counts.deleted).toBe(1);
+    expect(p.pulled).toEqual([]);
+  });
+
+  test("pull-only cannot delete in Todoist, so the task comes back", () => {
+    const p = plan({ config: { direction: "pull" } });
+    expect(p.commands).toEqual([]);
+    expect(p.pulled).toEqual(["t1"]);
+  });
+
+  test("the deleteLimit caps it, and the task is neither deleted nor pulled", () => {
+    const p = plan({
+      rtasks: [rtask(), rtask({ id: "t2" })],
+      snapshot: { ...waiting, t2: snap({ blockId: "" }) },
+      deletedPulls: ["t1", "t2"],
+      config: { deleteLimit: 1 },
+    });
+    expect(p.commands).toEqual([]);
+    expect(p.skippedDeletes.todoist).toBe(2);
+    expect(p.pulled).toEqual([]);
+  });
+
+  test("without proof it is pulled again, as before", () => {
+    const p = plan({ deletedPulls: [] });
+    expect(p.commands).toEqual([]);
+    expect(p.pulled).toEqual(["t1"]);
+  });
+
+  test("a task already gone from Todoist just drops its entry", () => {
+    const p = plan({ rtasks: [rtask({ isDeleted: true })] });
+    expect(p.commands).toEqual([]);
+    expect(p.snapshot).toEqual({});
+  });
+});
+
+describe("a mirrored delete never takes a live child block with it", () => {
+  const dying = () =>
+    input({
+      tasks: [task({ blockId: "b1", todoistId: "t1" }), task({ blockId: "b2", parentBlockId: "b1", depth: 1, fields: { content: "novo" } })],
+      rtasks: [rtask({ isDeleted: true })],
+      snapshot: { t1: snap() },
+    });
+
+  test("a new child is moved out first, next to where its parent was", () => {
+    const plan = planSync(dying());
+    expect(plan.intents.filter((i) => i.kind === "move" || i.kind === "delete")).toEqual([
+      { kind: "move", blockId: "b2", target: { toPage: "todoist-casa" } },
+      { kind: "delete", blockId: "b1" },
+    ]);
+  });
+
+  test("it lands under the nearest ancestor that stays", () => {
+    const plan = planSync(
+      input({
+        tasks: [
+          task({ blockId: "b0", todoistId: "t0" }),
+          task({ blockId: "b1", todoistId: "t1", parentBlockId: "b0", depth: 1 }),
+          task({ blockId: "b2", parentBlockId: "b1", depth: 2, fields: { content: "novo" } }),
+        ],
+        rtasks: [rtask({ id: "t0" }), rtask({ isDeleted: true, placement: { parentId: "t0" } })],
+        snapshot: { t0: snap({ blockId: "b0" }), t1: snap({ placement: { projectId: "p1", sectionId: null, parentId: "t0" } }) },
+      }),
+    );
+    expect(plan.intents.filter((i) => i.kind === "move")).toEqual([{ kind: "move", blockId: "b2", target: { toParent: "b0" } }]);
+  });
+
+  test("a child that is deleted too is left to the delete", () => {
+    const plan = planSync(
+      input({
+        tasks: [task({ blockId: "b1", todoistId: "t1" }), task({ blockId: "b2", todoistId: "t2", parentBlockId: "b1", depth: 1 })],
+        rtasks: [rtask({ isDeleted: true }), rtask({ id: "t2", isDeleted: true })],
+        snapshot: { t1: snap(), t2: snap({ blockId: "b2" }) },
+      }),
+    );
+    expect(plan.intents.filter((i) => i.kind === "move")).toEqual([]);
+    expect(plan.intents.filter((i) => i.kind === "delete")).toHaveLength(2);
+  });
+
+  test("nothing is deleted, so nothing is moved, past the delete limit", () => {
+    const plan = planSync({ ...dying(), config: { ...dying().config, deleteLimit: 0 } });
+    expect(plan.intents.filter((i) => i.kind === "move" || i.kind === "delete")).toEqual([]);
+  });
+});
+
+describe("placements that would close a cycle", () => {
+  const root = { projectId: "p1", sectionId: null, parentId: null };
+  const under = (parentId: string) => ({ projectId: "p1", sectionId: null, parentId });
+  const A = { blockId: "bA", todoistId: "A" };
+  const B = { blockId: "bB", todoistId: "B" };
+  const moves = (p: ReturnType<typeof planSync>) => p.commands.filter((c) => c.type === "item_move").map((c) => [c.args.id, c.args.parent_id ?? c.args.project_id]);
+  const blockMoves = (p: ReturnType<typeof planSync>) => p.intents.flatMap((i) => (i.kind === "move" ? [[i.blockId, i.target]] : []));
+
+  test("outl nests A under B while Todoist nested B under A: Todoist's placement wins", () => {
+    const plan = planSync(
+      input({
+        tasks: [task({ ...A, parentBlockId: "bB", depth: 1 }), task(B)],
+        rtasks: [rtask({ id: "A" }), rtask({ id: "B", placement: { parentId: "A" } })],
+        snapshot: { A: snap({ blockId: "bA" }), B: snap({ blockId: "bB" }) },
+      }),
+    );
+    expect(moves(plan)).toEqual([]);
+    // A leaves B first, then B goes under A: the host never sees a cycle
+    expect(blockMoves(plan)).toEqual([["bA", { toPage: "todoist-casa" }], ["bB", { toParent: "bA" }]]);
+    expect(plan.snapshot.A.placement).toEqual(root);
+    expect(plan.snapshot.B.placement).toEqual(under("A"));
+  });
+
+  test("two pushes and a pulled move that close a cycle together: one push gives way", () => {
+    const C = { blockId: "bC", todoistId: "C" };
+    const plan = planSync(
+      input({
+        tasks: [task({ ...A, parentBlockId: "bB", depth: 2 }), task({ ...B, parentBlockId: "bC", depth: 1 }), task(C)],
+        rtasks: [rtask({ id: "A" }), rtask({ id: "B" }), rtask({ id: "C", placement: { parentId: "A" } })],
+        snapshot: { A: snap({ blockId: "bA" }), B: snap({ blockId: "bB" }), C: snap({ blockId: "bC" }) },
+      }),
+    );
+    expect(moves(plan)).toEqual([["A", "B"]]);
+    expect(blockMoves(plan)).toEqual([["bB", { toPage: "todoist-casa" }], ["bC", { toParent: "bA" }]]);
+  });
+
+  test("a swap is sent shallow first", () => {
+    const plan = planSync(
+      input({
+        tasks: [task({ ...A, parentBlockId: "bB", depth: 1 }), task(B)],
+        rtasks: [rtask({ id: "A" }), rtask({ id: "B", placement: { parentId: "A" } })],
+        snapshot: { A: snap({ blockId: "bA" }), B: snap({ blockId: "bB", placement: under("A") }) },
+      }),
+    );
+    expect(moves(plan)).toEqual([["B", "p1"], ["A", "B"]]);
+    expect(blockMoves(plan)).toEqual([]);
+  });
+
+  test("a swap pulled into the blocks is applied shallow first", () => {
+    const plan = planSync(
+      input({
+        tasks: [task(A), task({ ...B, parentBlockId: "bA", depth: 1 })],
+        rtasks: [rtask({ id: "A", placement: { parentId: "B" } }), rtask({ id: "B" })],
+        snapshot: { A: snap({ blockId: "bA" }), B: snap({ blockId: "bB", placement: under("A") }) },
+      }),
+    );
+    expect(blockMoves(plan)).toEqual([["bB", { toPage: "todoist-casa" }], ["bA", { toParent: "bB" }]]);
+    expect(moves(plan)).toEqual([]);
+  });
+});
+

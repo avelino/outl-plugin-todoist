@@ -30,6 +30,8 @@ function input(o: {
   remotePlace?: Partial<Placement>;
   localEditedAt?: number | null;
   direction?: MergeInput["direction"];
+  recurring?: boolean;
+  baseUnseen?: boolean;
 }): MergeInput {
   return {
     todoistId: "t1",
@@ -38,6 +40,8 @@ function input(o: {
     remote: { fields: fields(o.remote), placement: place(o.remotePlace), updatedAt: UPDATED },
     localEditedAt: o.localEditedAt ?? null,
     direction: o.direction ?? "both",
+    recurring: o.recurring ?? false,
+    baseUnseen: o.baseUnseen ?? false,
   };
 }
 
@@ -113,11 +117,26 @@ describe("mergeTask", () => {
     expect(r.conflicts[0]?.winner).toBe("todoist");
   });
 
-  test("missing base with differing sides is a conflict", () => {
-    const r = mergeTask(input({ base: null, local: { deadline: "2026-02-01" } }));
+  test("missing base: a present value beats an absent one, in both orders", () => {
+    const a = mergeTask(input({ base: null, local: { deadline: "2026-02-01", priority: 1, labels: ["x"], scheduled: "2026-02-01" } }));
+    expect(a.conflicts).toEqual([]);
+    expect(a.merged.fields).toMatchObject({ deadline: "2026-02-01", priority: 1, labels: ["x"], scheduled: "2026-02-01" });
+    expect(a.pushFields).toEqual(["scheduled", "deadline", "priority", "labels"]);
+    const b = mergeTask(input({ base: null, remote: { deadline: "2026-02-01", priority: 1, labels: ["x"], repeat: "every day" } }));
+    expect(b.conflicts).toEqual([]);
+    expect(b.merged.fields).toMatchObject({ deadline: "2026-02-01", priority: 1, labels: ["x"], repeat: "every day" });
+    expect(b.pushFields).toEqual([]);
+  });
+
+  test("missing base: two different present values are still a conflict", () => {
+    const r = mergeTask(input({ base: null, local: { deadline: "2026-02-01" }, remote: { deadline: "2026-03-01" } }));
     expect(r.conflicts).toHaveLength(1);
     expect(r.conflicts[0]?.field).toBe("deadline");
-    expect(r.merged.fields.deadline).toBeNull();
+  });
+
+  test("missing base: content and state keep their conflict rules", () => {
+    const r = mergeTask(input({ base: null, local: { content: "a2", state: "DONE" }, remote: { content: "a3" } }));
+    expect(r.conflicts.map((c) => c.field)).toEqual(["content", "state"]);
   });
 
   test("missing base and equal sides is clean", () => {
@@ -179,5 +198,118 @@ describe("mergeTask", () => {
     expect(r.pullPlacement).toBe(true);
     expect(r.pushFields).toEqual([]);
     expect(r.conflicts).toEqual([]);
+  });
+
+  test("a subtask's section comes from its parent: a section that differs is not a move", () => {
+    const r = mergeTask(
+      input({
+        basePlace: { parentId: "t2" },
+        localPlace: { parentId: "t2", sectionId: "s1" },
+        remotePlace: { parentId: "t2", sectionId: null },
+      }),
+    );
+    expect(r.pushPlacement).toBe(false);
+    expect(r.pullPlacement).toBe(false);
+  });
+
+  test("a task with no parent still compares its section", () => {
+    const r = mergeTask(input({ localPlace: { sectionId: "s1" } }));
+    expect(r.pushPlacement).toBe(true);
+  });
+});
+
+describe("mergeTask: recurring tasks", () => {
+  const rec = { recurring: true, remote: { repeat: "every day", scheduled: "2026-03-05" } };
+  const dir = ["both", "push"] as const;
+
+  test("a missing, empty or unreadable repeat or scheduled is not a change: the remote value is merged and pulled", () => {
+    for (const direction of dir) {
+      for (const base of [null, { repeat: "every day", scheduled: "2026-03-05" }, { repeat: "every day", scheduled: "2026-03-04" }]) {
+        const r = mergeTask(input({ ...rec, direction, base, local: { repeat: null, scheduled: null } }));
+        expect(r.merged.fields.repeat).toBe("every day");
+        expect(r.merged.fields.scheduled).toBe("2026-03-05");
+        expect(r.pushFields).toEqual([]);
+        expect(r.pullFields).toEqual(["scheduled", "repeat"]);
+      }
+    }
+  });
+
+  test("push: a date moved in Todoist comes back, nothing is pushed (F1, F2)", () => {
+    const r = mergeTask(
+      input({ ...rec, direction: "push", base: { repeat: "every day", scheduled: "2026-03-04" }, local: { repeat: "every day", scheduled: "2026-03-04" } }),
+    );
+    expect(r.pushFields).toEqual([]);
+    expect(r.pullFields).toEqual(["scheduled"]);
+    expect(r.merged.fields.scheduled).toBe("2026-03-05");
+  });
+
+  test("push: other fields keep the push meaning on a recurring task", () => {
+    const r = mergeTask(input({ ...rec, direction: "push", base: { content: "a", repeat: "every day", scheduled: "2026-03-05" }, local: { content: "b", repeat: "every day", scheduled: "2026-03-05" }, remote: { ...rec.remote, content: "c" } }));
+    expect(r.merged.fields.content).toBe("b");
+    expect(r.pushFields).toEqual(["content"]);
+    expect(r.pullFields).toEqual([]);
+  });
+
+  test("a DONE closes when the occurrence the user saw is still the open one", () => {
+    for (const direction of dir) {
+      const r = mergeTask(input({ ...rec, direction, base: { repeat: "every day", scheduled: "2026-03-05" }, local: { state: "DONE", repeat: "every day", scheduled: "2026-03-05" } }));
+      expect(r.merged.fields.state).toBe("DONE");
+      expect(r.pushFields).toEqual(["state"]);
+      expect(r.completionNotSent).toBe(false);
+    }
+  });
+
+  test("a DONE the base already knew, with the date moved on: the remote state wins, no push", () => {
+    for (const direction of dir) {
+      const r = mergeTask(input({ ...rec, direction, base: { state: "DONE", repeat: "every day", scheduled: "2026-03-04" }, local: { state: "DONE", repeat: "every day", scheduled: "2026-03-04" } }));
+      expect(r.merged.fields.state).toBe("TODO");
+      expect(r.pushFields).toEqual([]);
+      expect(r.pullFields).toEqual(["state", "scheduled"]);
+      expect(r.completionNotSent).toBe(false);
+    }
+  });
+
+  test("a DONE with the date moved in Todoist since the base: no close, the block goes back, and it is counted", () => {
+    for (const direction of dir) {
+      const r = mergeTask(input({ ...rec, direction, base: { repeat: "every day", scheduled: "2026-03-04" }, local: { state: "DONE", repeat: "every day", scheduled: "2026-03-04" } }));
+      expect(r.merged.fields.state).toBe("TODO");
+      expect(r.pushFields).toEqual([]);
+      expect(r.pullFields).toEqual(["state", "scheduled"]);
+      expect(r.completionNotSent).toBe(true);
+    }
+  });
+
+  test("a DONE on a task created from outl with no date closes: the date Todoist gave it is no move", () => {
+    const r = mergeTask(input({ ...rec, baseUnseen: true, base: { repeat: "every day", scheduled: null }, local: { state: "DONE", repeat: "every day", scheduled: null } }));
+    expect(r.merged.fields.state).toBe("DONE");
+    expect(r.pushFields).toEqual(["state"]);
+    expect(r.completionNotSent).toBe(false);
+  });
+
+  test("a base with no date that the plugin has read before is not that case: the date is a move, no close", () => {
+    const r = mergeTask(input({ ...rec, baseUnseen: false, base: { repeat: "every day", scheduled: null }, local: { state: "DONE", repeat: "every day", scheduled: null } }));
+    expect(r.merged.fields.state).toBe("TODO");
+    expect(r.pushFields).toEqual([]);
+    expect(r.completionNotSent).toBe(true);
+  });
+
+  test("a DONE with no base: no close", () => {
+    const r = mergeTask(input({ ...rec, base: null, local: { state: "DONE", repeat: "every day", scheduled: "2026-03-05" } }));
+    expect(r.merged.fields.state).toBe("TODO");
+    expect(r.pushFields).toEqual([]);
+    expect(r.completionNotSent).toBe(false);
+  });
+
+  test("a DONE against a DOING label with the same date: still a close", () => {
+    const r = mergeTask(input({ ...rec, base: { repeat: "every day", scheduled: "2026-03-05" }, local: { state: "DONE", repeat: "every day", scheduled: "2026-03-05" }, remote: { ...rec.remote, state: "DOING" } }));
+    expect(r.merged.fields.state).toBe("DONE");
+  });
+
+  test("a task that is not recurring: DONE still outranks TODO, absence of repeat is not special", () => {
+    const r = mergeTask(input({ base: { state: "TODO" }, local: { state: "DONE" }, remote: { state: "DOING" } }));
+    expect(r.merged.fields.state).toBe("DONE");
+    const s = mergeTask(input({ base: { repeat: "every day" }, local: { repeat: null }, remote: { repeat: "every day" } }));
+    expect(s.merged.fields.repeat).toBeNull();
+    expect(s.pushFields).toEqual(["repeat"]);
   });
 });
