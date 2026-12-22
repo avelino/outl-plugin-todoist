@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { handleOp } from "../src/hook";
+import { closeUuid } from "../src/hash";
 import { fakeCtx } from "./fake-ctx";
 import * as N from "./recurring-world";
 
@@ -211,7 +212,10 @@ describe("a recurring task created from outl with no date", () => {
           if (c.type === "item_close") closes.push(c.args.id);
           if (c.type === "item_add") {
             tm[(c as unknown as { temp_id: string }).temp_id] = "I7";
-            items.push({ id: "I7", content: c.args.content, project_id: "P1", checked: false, labels: [], updated_at: "2026-12-21T12:00:00Z", due: { date: "2026-12-21", string: c.args.due.string, is_recurring: true, lang: "en", timezone: null } });
+            items.push({ id: "I7", content: c.args.content, project_id: "P1", checked: false, labels: [], updated_at: "2026-12-21T12:00:00Z", due: null });
+          }
+          if (c.type === "item_update" && c.args.due && items[0]) {
+            items[0].due = { date: "2026-12-21", string: c.args.due.string, is_recurring: true, lang: "en", timezone: null };
           }
         }
         return mk({ sync_token: "W", sync_status: st, temp_id_mapping: tm });
@@ -278,5 +282,55 @@ describe("what a run keeps and says about a recurring task", () => {
     for (let i = 0; i < 4; i++) await N.run(ctx);
     expect(ctx.logs.filter((l) => l.includes("has no block any more"))).toHaveLength(1);
     expect(deletes(ctx)).toHaveLength(0);
+  });
+});
+
+describe("close uuid per occurrence", () => {
+  test("a second device's close of the same occurrence is swallowed", async () => {
+    const t = new N.Todoist();
+    const ctx = await N.linkedLive(t);
+    N.tick(ctx);
+    t.hooks.beforeWrite = () => { t.hooks.beforeWrite = undefined; t.apply({ type: "item_close", uuid: closeUuid("I1", "2026-12-21"), args: { id: "I1" } }); };
+    await N.run(ctx);
+    expect(t.advances).toBe(1);
+  });
+});
+
+describe("repeat and date edited in one go", () => {
+  test("text first, the typed date lands in the next run", async () => {
+    const t = new N.Todoist();
+    const ctx = await N.linkedLive(t);
+    t.reanchorTo = "2026-12-23";
+    N.setProp(ctx, "b1", "repeat", "every 2 days");
+    N.setProp(ctx, "b1", "scheduled", "[[2026-12-30]]");
+    await N.run(ctx);
+    expect(dueUpdates(ctx)).toHaveLength(1);
+    expect(dueUpdates(ctx)[0].args.due).toEqual({ string: "every 2 days", lang: "en" });
+    expect(t.date).toBe("2026-12-23");
+    expect(N.blockState(ctx)).toBe("TODO [[2026-12-30]] every 2 days");
+    await sleep();
+    await N.run(ctx);
+    expect(dueUpdates(ctx).at(-1)?.args.due).toMatchObject({ string: "every 2 days", date: "2026-12-30", is_recurring: true });
+    expect(t.date).toBe("2026-12-30");
+    expect(N.blockState(ctx)).toBe("TODO [[2026-12-30]] every 2 days");
+    const sends = dueUpdates(ctx).length;
+    await sleep();
+    await N.run(ctx);
+    expect(dueUpdates(ctx)).toHaveLength(sends);
+  });
+
+  test("a refused text sends no date and keeps both in the block", async () => {
+    const t = new N.Todoist();
+    const ctx = await N.linkedLive(t);
+    N.setProp(ctx, "b1", "repeat", "bananas");
+    N.setProp(ctx, "b1", "scheduled", "[[2026-12-30]]");
+    await N.run(ctx);
+    expect((ctx.store.get("snapshot") as Record<string, { dateOwed?: true }>).I1.dateOwed).toBeUndefined();
+    await sleep();
+    await N.run(ctx);
+    const dues = dueUpdates(ctx);
+    expect(dues.length).toBeGreaterThanOrEqual(2);
+    for (const d of dues) expect(d.args.due).toEqual({ string: "bananas", lang: "en" });
+    expect(N.blockState(ctx)).toBe("TODO [[2026-12-30]] bananas");
   });
 });

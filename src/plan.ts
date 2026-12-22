@@ -1,5 +1,5 @@
 import type { MoveTarget, TreeNode } from "@outl/plugin-sdk";
-import { stableUuid } from "./hash";
+import { closeUuid, stableUuid } from "./hash";
 import { mergeTask, norm, type MergeResult } from "./merge";
 import type {
   Config,
@@ -21,7 +21,7 @@ import type {
 } from "./model";
 import { blockText, fieldProps } from "./outl/fields";
 import { TEMP_REF } from "./outbox";
-import { contentArgs } from "./todoist/fields";
+import { contentArgs, dateOwed, firstDueArg } from "./todoist/fields";
 
 export interface PlanInput {
   local: LocalState;
@@ -95,6 +95,7 @@ interface Ctx {
   sectionRef: Map<string, string>; // section blockId -> section id (or temp id)
   sectionBlock: Map<string, string>; // remote section id -> blockId
   newSections: Map<string, { slug: string; node: TreeNode }>;
+  owed: Set<string>; // tasks whose recurrence text went out alone: their date is still to be sent
 }
 
 function newCtx(input: PlanInput): Ctx {
@@ -130,12 +131,13 @@ function newCtx(input: PlanInput): Ctx {
     sectionRef: new Map(),
     sectionBlock: new Map(),
     newSections: new Map(),
+    owed: new Set(),
   };
 }
 
 /** A command that is not an add: uuid is stable inside one run, unique across runs. */
-function emit(c: Ctx, type: string, owner: string, args: Record<string, unknown>, tag = ""): string {
-  const uuid = stableUuid(`${c.input.runId}:${type}:${owner}${tag}`);
+function emit(c: Ctx, type: string, owner: string, args: Record<string, unknown>, tag = "", fixedUuid?: string): string {
+  const uuid = fixedUuid ?? stableUuid(`${c.input.runId}:${type}:${owner}${tag}`);
   c.rest.push({ type, uuid, args });
   c.plan.commandOwners[uuid] = owner;
   return uuid;
@@ -445,27 +447,32 @@ function pushTask(c: Ctx, id: string, m: MergeResult, r: RemoteTask): string | n
   }
   if (Object.keys(args).length > 0) emit(c, "item_update", id, { id, ...args });
   // Its own command: a text Todoist cannot read is refused alone and never blocks another edit.
-  if (due !== undefined) emit(c, "item_update", id, { id, due }, ":due");
-  let closeUuid: string | null = null;
+  if (due !== undefined) {
+    emit(c, "item_update", id, { id, due }, ":due");
+    if (dateOwed(f, r)) c.owed.add(id);
+  }
+  let closed: string | null = null;
   if (closing) {
-    closeUuid = emit(c, "item_close", id, { id });
+    // One uuid per occurrence: a close sent twice (retry, hook, other device) advances once.
+    closed = emit(c, "item_close", id, { id }, "", r.isRecurring ? closeUuid(id, r.fields.scheduled) : undefined);
     c.plan.counts.closed++;
   }
   if (m.pushPlacement) {
     const p = m.merged.placement;
     emit(c, "item_move", id, { id, ...(p.parentId ? { parent_id: p.parentId } : p.sectionId ? { section_id: p.sectionId } : { project_id: p.projectId }) });
   }
-  return closing && r.isRecurring ? closeUuid : null;
+  return closing && r.isRecurring ? closed : null;
 }
 
 /** What the commands of `pushTask` carry: the merged value of each pushed field, and the placement when it moved. */
 function recordPush(c: Ctx, id: string, blockId: string, m: MergeResult, r: RemoteTask): void {
   if (m.pushFields.length === 0 && !m.pushPlacement) return;
   const sent: Record<string, unknown> = {};
-  for (const k of m.pushFields) sent[k] = m.merged.fields[k];
+  const owed = c.owed.has(id);
+  for (const k of m.pushFields) if (!(owed && k === "scheduled")) sent[k] = m.merged.fields[k];
   const recurs = r.isRecurring || m.merged.fields.repeat !== null;
   const closing = sent.state === "DONE" && recurs ? { closing: m.merged.fields.scheduled } : {};
-  c.plan.outbox.push({ kind: "push", id, blockId, fields: sent as Partial<TaskFields>, placement: m.pushPlacement ? m.merged.placement : null, ...closing });
+  c.plan.outbox.push({ kind: "push", id, blockId, fields: sent as Partial<TaskFields>, placement: m.pushPlacement ? m.merged.placement : null, ...closing, ...(owed ? { dateLater: true as const } : {}) });
 }
 
 function moveTarget(c: Ctx, p: Placement): MoveTarget | null {
@@ -483,13 +490,13 @@ function moveTarget(c: Ctx, p: Placement): MoveTarget | null {
 }
 
 /** Returns false when a placement move had to wait for a block that does not exist yet. */
-function pullTask(c: Ctx, t: LocalTask, m: MergeResult, closeUuid: string | null, pend: PendingPull): boolean {
+function pullTask(c: Ctx, t: LocalTask, m: MergeResult, closed: string | null, pend: PendingPull): boolean {
   const f = m.merged.fields;
   const pullContent = m.pullFields.includes("content");
-  const pullState = m.pullFields.includes("state") || closeUuid !== null;
+  const pullState = m.pullFields.includes("state") || closed !== null;
   if (pullContent || pullState) {
-    const state = closeUuid !== null ? "TODO" : f.state;
-    const ifFailed = closeUuid !== null ? { ifFailed: { uuid: closeUuid, text: blockText(f.state, f.content) } } : {};
+    const state = closed !== null ? "TODO" : f.state;
+    const ifFailed = closed !== null ? { ifFailed: { uuid: closed, text: blockText(f.state, f.content) } } : {};
     c.plan.intents.push({ kind: "edit", blockId: t.blockId, text: blockText(state, f.content), ...ifFailed });
     // Only what was pulled: the other half of the text is the block's own value, and a rejection must not undo its base.
     if (pullContent) pend.fields.content = f.content;
@@ -518,13 +525,17 @@ interface Linked {
   m: MergeResult;
 }
 
+/** The base of a task whose date is owed: Todoist re-anchored the date when it took the text, so its date is the base. */
+const owedBase = (e: SnapshotEntry | undefined, r: RemoteTask): SnapshotEntry | null =>
+  !e ? null : e.dateOwed && r.isRecurring ? { ...e, fields: { ...e.fields, scheduled: r.fields.scheduled } } : e;
+
 function mergeLinked(c: Ctx): Linked[] {
   const { remote, snapshot, localEdits, config } = c.input;
   const out: Linked[] = [];
   for (const [id, t] of c.links) {
     const r = remote.tasks[id];
     if (!r || r.isDeleted || !c.pageProject.has(t.pageSlug)) continue;
-    const base = snapshot[id] ?? null;
+    const base = owedBase(snapshot[id], r);
     const local = { fields: t.fields, placement: localPlacement(c, t) };
     const m = mergeTask({
       todoistId: id,
@@ -605,24 +616,26 @@ function orderMoves(c: Ctx, items: Linked[]): void {
 function applyLinked(c: Ctx, x: Linked): void {
   const { id, t, r, base, local, m } = x;
   const before = c.rest.length + c.plan.intents.length;
-  const closeUuid = pushTask(c, id, m, r);
+  const closed = pushTask(c, id, m, r);
   recordPush(c, id, t.blockId, m, r);
-  const reset = closeUuid !== null;
+  const reset = closed !== null;
   // A DONE the run did not send (Todoist already moved on) is counted: if the host skips the reset, the base must not forget it.
   const counted = base && r.isRecurring && local.fields.state === "DONE" && m.merged.fields.state !== "DONE";
   // A close of a task with no date in the base: the base takes the date that was closed, or it could not tell the next one apart.
   const dated = base && reset && base.fields.scheduled === null ? { ...base, fields: { ...base.fields, scheduled: r.fields.scheduled } } : base;
   const prev = counted ? { ...base, fields: { ...base.fields, state: "DONE" as const } } : dated;
   const pend: PendingPull = { id, blockId: t.blockId, prev, link: c.adopted.has(id), fields: {}, move: null };
-  const placed = pullTask(c, t, m, closeUuid, pend);
+  const placed = pullTask(c, t, m, closed, pend);
   if (pend.link || pend.move || Object.keys(pend.fields).length > 0) c.plan.pending.push(pend);
   if (c.rest.length + c.plan.intents.length > before) c.plan.counts.updated++;
-  const fields: TaskFields = reset ? { ...m.merged.fields, state: "TODO" } : m.merged.fields;
+  const owed = c.owed.has(id);
+  const fields: TaskFields = { ...m.merged.fields, ...(reset ? { state: "TODO" as const } : {}), ...(owed ? { scheduled: r.fields.scheduled } : {}) };
   c.plan.snapshot[id] = {
     blockId: t.blockId,
     fields,
     placement: placed ? m.merged.placement : (base?.placement ?? local.placement),
     updatedAt: r.updatedAt,
+    ...(owed ? { dateOwed: true as const } : {}),
   };
 }
 
@@ -707,11 +720,14 @@ function localOnlyTasks(c: Ctx): void {
     c.creates.push({ type: "item_add", uuid, temp_id: temp, args });
     c.plan.commandOwners[uuid] = temp;
     c.plan.intents.push({ kind: "setPropFromTemp", blockId: t.blockId, key: "todoist-id", tempId: temp });
+    if (t.fields.repeat) emit(c, "item_update", temp, { id: temp, due: firstDueArg(t.fields) }, ":due");
     if (t.fields.state === "DONE") {
       emit(c, "item_close", temp, { id: temp });
       c.plan.counts.closed++;
     }
-    c.plan.snapshot[temp] = { blockId: t.blockId, fields: t.fields, placement: pl, updatedAt: "" };
+    // The text goes alone, so Todoist may move the date: the base keeps no date, and the block's is owed.
+    const owed = t.fields.repeat !== null && t.fields.scheduled !== null;
+    c.plan.snapshot[temp] = { blockId: t.blockId, fields: owed ? { ...t.fields, scheduled: null } : t.fields, placement: pl, updatedAt: "", ...(owed ? { dateOwed: true as const } : {}) };
     c.plan.pending.push({ id: temp, blockId: t.blockId, prev: null, link: true, fields: {}, move: null });
     c.plan.outbox.push({ kind: "add", id: temp, blockId: t.blockId, fields: t.fields, placement: pl });
     c.plan.counts.created++;

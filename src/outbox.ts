@@ -43,7 +43,9 @@ function settlePush(e: OutboxEntry, snapshot: Snapshot, remote: RemoteState): vo
     else fields.scheduled = closing;
   }
   const placement = e.placement && !hasTemp(e.placement) && samePlacement(e.placement, r.placement) ? e.placement : entry.placement;
-  snapshot[e.id] = { ...entry, fields: fields as unknown as TaskFields, placement };
+  // The text landed and the date did not go with it: Todoist may have re-anchored it, so the block's date is still owed.
+  const owed = e.dateLater && r.isRecurring && norm("repeat", r.fields.repeat) === norm("repeat", e.fields.repeat) ? { dateOwed: true as const } : {};
+  snapshot[e.id] = { ...entry, fields: fields as unknown as TaskFields, placement, ...owed };
 }
 
 /**
@@ -89,7 +91,10 @@ export function settleOutbox(a: { entries: OutboxEntry[]; snapshot: Snapshot; re
       continue;
     }
     taken.add(r.id);
-    snapshot[r.id] = { blockId: e.blockId, fields: e.fields as TaskFields, placement: resolved(e.placement as Placement, r.placement), updatedAt: r.updatedAt };
+    // The due went in its own command: it may not have landed, or Todoist may have moved the date. Its base is what it holds.
+    const sent = e.fields as TaskFields;
+    const fields = sent.repeat !== null ? { ...sent, scheduled: r.fields.scheduled, repeat: r.fields.repeat } : sent;
+    snapshot[r.id] = { blockId: e.blockId, fields, placement: resolved(e.placement as Placement, r.placement), updatedAt: r.updatedAt };
   }
   return { snapshot, unmatched };
 }

@@ -82,6 +82,16 @@ describe("settleOutbox: an add whose answer was lost", () => {
     expect(out.unmatched).toEqual([]);
   });
 
+  test("a lost add with a repeat takes the due Todoist holds as base", () => {
+    const sent = add({ fields: fields({ content: "pao", repeat: "every day", scheduled: "2026-12-25" }) });
+    const held = settle([sent], { tasks: [edited], rtasks: [created({ fields: { repeat: "every day", scheduled: "2026-12-22" } })] });
+    expect(held.snapshot.I9.fields.scheduled).toBe("2026-12-22");
+    expect(held.snapshot.I9.fields.repeat).toBe("every day");
+    const bare = settle([sent], { tasks: [edited], rtasks: [created()] });
+    expect(bare.snapshot.I9.fields.scheduled).toBeNull();
+    expect(bare.snapshot.I9.fields.repeat).toBeNull();
+  });
+
   test("no such task in Todoist: the add never arrived, it stays for the next try", () => {
     const out = settle([add()], { tasks: [edited], rtasks: [created({ fields: { content: "outro" } })] });
     expect(out.snapshot).toEqual({});
@@ -260,5 +270,16 @@ describe("an add that landed but whose task cannot be seen", () => {
     expect(plan.commands.map((c) => c.type)).toEqual(["item_add"]);
     expect(plan.outbox.map((e) => e.blockId)).toEqual(["b3"]);
     expect(Object.values(plan.snapshot).map((e) => e.blockId)).toEqual(["b3"]);
+  });
+});
+
+describe("settleOutbox: a push whose text-only due answer was lost", () => {
+  test("a lost text-only push leaves the date owed", () => {
+    const entry = push({ fields: { repeat: "every 2 days" }, dateLater: true });
+    const base = { tasks: [task({ todoistId: "t1" })], snapshot: { t1: snap({ fields: { repeat: "every day", scheduled: "2026-12-21" } }) } };
+    const landed = settle([entry], { ...base, rtasks: [rtask({ isRecurring: true, fields: { repeat: "every 2 days", scheduled: "2026-12-23" } })] });
+    expect(landed.snapshot.t1.dateOwed).toBe(true);
+    const lost = settle([entry], { ...base, rtasks: [rtask({ isRecurring: true, fields: { repeat: "every day", scheduled: "2026-12-21" } })] });
+    expect(lost.snapshot.t1.dateOwed).toBeUndefined();
   });
 });

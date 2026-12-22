@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.1
+
+- A conflict between an outl edit and a Todoist edit of the same field goes to the newer edit again. The plugin's engine (Boa) cannot parse Todoist's `updated_at` (6 fractional digits): it read as NaN, so Todoist won every such conflict. Times are now cut to milliseconds before parsing (`parseTime`), measured in the engine.
+- A deadline is a date. A time typed in `deadline::` is ignored for sync (Todoist stores the date and drops the time), so with `direction: push` it is no longer sent every run. The prop text in the block is not rewritten.
+- Editing `repeat::` and `scheduled::` in one go no longer loses the date. A recurrence text new to Todoist always goes alone (Todoist validates it that way and may move the date), the date stays in the block and is owed: the run after sends it with the stored text, language and timezone (`dateOwed` in the snapshot, `dateLater` in the outbox). The same holds for a one-off task with a date that gains a repeat.
+- A new block with `repeat::` is added without a due, and the recurrence text goes in an `item_update` of its own on the same request (before the close of a DONE block). A text Todoist refuses no longer fails the add, so the task is created and the text is retried as an edit. With a date too, the date is owed: the base keeps no date and the entry carries `dateOwed` (the next run sends it with the stored text). A block with a date and no repeat still sends the date in the add.
+- The close of a recurring task has one uuid per occurrence (`closeUuid(id, date)`), in the run and in the hook. Todoist answers a resent uuid with "ok" and does not advance, so a retry, the hook and a second device closing the same date advance once. Non-recurring closes keep their per-run uuid.
+- A full read that lags behind the cache no longer reverts a task. It replaces a cached task only if its `updated_at` is not older, so a stale read does not pull an old edit back into the block, reopen a closed task or bring a deleted one back. Known limit: run 0 has no cache, so a task created inside the lag shows up at the next full read.
+
 ## 0.2.0
 
 - Recurring tasks keep their recurrence. A date change now sends the recurrence text, `is_recurring`, language and timezone together, and in its own `item_update`, so a refused text never blocks another edit. A text change sends the text alone. A missing `scheduled::` or `repeat::` is not an edit.

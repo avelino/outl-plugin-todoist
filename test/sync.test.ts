@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { Block, FetchOptions, Page } from "@outl/plugin-sdk";
 import { stableUuid } from "../src/hash";
 import { handleOp } from "../src/hook";
+import type { RemoteState } from "../src/model";
 import { runSync } from "../src/sync";
 import { fakeCtx, type FakeCtx, type ScriptedResponse } from "./fake-ctx";
 
@@ -107,6 +108,18 @@ describe("runSync", () => {
     expect(ctx.store.get("syncToken")).toBe("T2");
   });
 
+  test("push: a deadline with a time is not pushed every run", async () => {
+    const ctx = fakeCtx({
+      secrets: TOKEN,
+      config: { direction: "push" },
+      pages: [casa],
+      blocks: [blk("b1", "leite", { props: { "todoist-id": "I1", deadline: "[[2026-12-25]] 10:00" } })],
+      net: [read(readBody({ full_sync: true, projects: [project], items: [item({ deadline: { date: "2026-12-25" } })] }))],
+    });
+    await run(ctx);
+    expect(writes(ctx)).toEqual([]);
+  });
+
   test("local DONE closes the task in todoist", async () => {
     const ctx = fakeCtx({
       secrets: TOKEN,
@@ -195,6 +208,52 @@ describe("runSync", () => {
     expect(writes(ctx).flatMap((r) => sentCommands(r.opts)).map((c) => c.type)).toEqual(["item_add", "item_close", "item_close"]);
   });
 
+  describe("a new block with a repeat", () => {
+    type Entry = { blockId: string; fields: { state: string; repeat: string | null; scheduled: string | null }; dateOwed?: true };
+    const snapOf = (ctx: FakeCtx) => ctx.store.get("snapshot") as Record<string, Entry>;
+    const added = (o: Partial<Block>, fail: string[]) =>
+      fakeCtx({
+        secrets: TOKEN,
+        pages: [casa],
+        blocks: [blk("b1", "pagar", { props: { repeat: "every month" }, ...o })],
+        net: [read(readBody({ full_sync: true, projects: [project] })), write({}, fail)],
+      });
+
+    test("a refused recurrence text does not stop the task from being created", async () => {
+      const ctx = added({}, ["item_update:due"]);
+      await run(ctx);
+      const [[id, entry]] = Object.entries(snapOf(ctx));
+      expect(id.startsWith("R-")).toBe(true);
+      expect(entry.blockId).toBe("b1");
+      expect(entry.fields.repeat).toBeNull();
+      expect(entry.fields.scheduled).toBeNull();
+      expect(entry.fields.state).toBe("TODO");
+      expect(entry.dateOwed).toBeUndefined();
+      ctx.script(read(readBody({ sync_token: "T2", items: [item({ id, content: "pagar" })] })), write());
+      await run(ctx);
+      const sent = writes(ctx).flatMap((r) => sentCommands(r.opts));
+      expect(sent.filter((c) => c.type === "item_add")).toHaveLength(1);
+      expect(sent.filter((c) => c.type === "item_update").map((c) => c.args)).toEqual([
+        { id: expect.any(String), due: { string: "every month" } },
+        { id, due: { string: "every month" } },
+      ]);
+    });
+
+    test("a DONE block whose due was refused stays DONE: the close landed", async () => {
+      const ctx = added({ todo: "DONE" }, ["item_update:due"]);
+      await run(ctx);
+      const [[, entry]] = Object.entries(snapOf(ctx));
+      expect(entry.fields.state).toBe("DONE");
+      expect(entry.fields.repeat).toBeNull();
+    });
+
+    test("a refused add takes its due with it", async () => {
+      const ctx = added({}, ["item_add", "item_update:due"]);
+      await run(ctx);
+      expect(snapOf(ctx)).toEqual({});
+    });
+  });
+
   test("a failed item_update keeps the local edit time", async () => {
     const ctx = fakeCtx({
       secrets: TOKEN,
@@ -257,6 +316,47 @@ describe("runSync", () => {
       ],
     });
     await run(ctx);
+    ctx.store.set("runCount", 12);
+    await run(ctx);
+    expect(ctx.liveBlocks()).toEqual([]);
+  });
+});
+
+describe("runSync with a full read older than the stored token", () => {
+  test("a full read older than the stored token does not revert a task", async () => {
+    const ctx = fakeCtx({
+      secrets: TOKEN,
+      net: [
+        read(readBody({ full_sync: true, projects: [project], items: [item({ content: "leite", updated_at: "2026-01-01T10:00:00Z" })] })),
+        read(readBody({ sync_token: "T2", items: [item({ content: "leite v2", updated_at: "2026-01-01T12:00:00Z" })] })),
+        read(readBody({ full_sync: true, sync_token: "T3", projects: [project], items: [item({ content: "leite", updated_at: "2026-01-01T10:00:00Z" })] })),
+        read(readBody({ sync_token: "T4" })),
+      ],
+    });
+    await run(ctx);
+    await run(ctx);
+    expect(ctx.liveBlocks().map((b) => b.text)).toEqual(["leite v2"]);
+    ctx.store.set("runCount", 12);
+    const before = writes(ctx).length;
+    await run(ctx);
+    expect(ctx.liveBlocks().map((b) => b.text)).toEqual(["leite v2"]);
+    expect(writes(ctx).length).toBe(before);
+    expect((ctx.store.get("remote") as RemoteState).tasks.I1.fields.content).toBe("leite v2");
+  });
+
+  test("a task deleted before the stored token is not pulled again by a stale full read", async () => {
+    const ctx = fakeCtx({
+      secrets: TOKEN,
+      net: [
+        read(readBody({ full_sync: true, projects: [project], items: [item({ updated_at: "2026-01-01T10:00:00Z" })] })),
+        read(readBody({ sync_token: "T2", items: [item({ is_deleted: true, updated_at: "2026-01-01T12:00:00Z" })] })),
+        read(readBody({ full_sync: true, sync_token: "T3", projects: [project], items: [item({ updated_at: "2026-01-01T10:00:00Z" })] })),
+        read(readBody({ sync_token: "T4" })),
+      ],
+    });
+    await run(ctx);
+    await run(ctx);
+    expect(ctx.liveBlocks()).toEqual([]);
     ctx.store.set("runCount", 12);
     await run(ctx);
     expect(ctx.liveBlocks()).toEqual([]);
@@ -1102,3 +1202,34 @@ describe("a mirrored delete the host dropped", () => {
   });
 });
 
+
+describe("an owed date", () => {
+  const due = (date: string) => ({ date, is_recurring: true, string: "every 2 days", lang: "en" });
+  const owed = async (fail: string[]) => {
+    const ctx = fakeCtx({
+      secrets: TOKEN,
+      net: [read(readBody({ full_sync: true, projects: [project], items: [item({ due: due("2026-12-21") })] }))],
+    });
+    await run(ctx);
+    const b = ctx.allBlocks[0];
+    b.props = { ...b.props, scheduled: "[[2026-12-30]]" };
+    const snapshot = ctx.store.get("snapshot") as Record<string, { dateOwed?: true }>;
+    snapshot.I1.dateOwed = true;
+    ctx.store.set("snapshot", snapshot);
+    ctx.script(read(readBody({ sync_token: "T3", items: [item({ due: due("2026-12-23"), updated_at: "2026-01-02T00:00:00Z" })] })), write({}, fail));
+    return ctx;
+  };
+
+  test("a failed owed date push keeps the marker", async () => {
+    const ctx = await owed(["item_update:due"]);
+    await run(ctx);
+    const snap = (ctx.store.get("snapshot") as Record<string, { dateOwed?: true; fields: { scheduled: string | null } }>).I1;
+    expect(snap.dateOwed).toBe(true);
+    expect(snap.fields.scheduled).toBe("2026-12-21");
+    ctx.script(read(readBody({ sync_token: "T4" })), write());
+    await run(ctx);
+    const dues = writes(ctx).flatMap((r) => sentCommands(r.opts)).filter((c) => c.type === "item_update");
+    expect(dues.at(-1)?.args.due).toMatchObject({ string: "every 2 days", date: "2026-12-30", is_recurring: true });
+    expect(ctx.logs.filter((l) => l.includes("conflict"))).toEqual([]);
+  });
+});

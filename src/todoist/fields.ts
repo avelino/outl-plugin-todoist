@@ -60,7 +60,7 @@ export function remoteTaskFromItem(item: TodoistItem, doingLabel: string): Remot
       content: item.content,
       state,
       scheduled: item.due ? scheduledFromDue(item.due.date) : null,
-      deadline: item.deadline?.date ?? null,
+      deadline: item.deadline?.date.slice(0, 10) ?? null,
       repeat: recurring ? (item.due?.string ?? null) : null,
       priority: priorityFromApi(item.priority),
       labels,
@@ -92,12 +92,20 @@ const withSeconds = (scheduled: string): string => (scheduled.includes("T") ? `$
 
 function dueArg(f: TaskFields): Record<string, unknown> | null {
   if (!f.scheduled && !f.repeat) return null;
-  if (f.repeat) {
-    return f.scheduled
-      ? { string: f.repeat, date: withSeconds(f.scheduled), is_recurring: true }
-      : { string: f.repeat };
-  }
+  // The text always goes alone: Todoist validates it that way, and the date follows once the text is the base.
+  if (f.repeat) return { string: f.repeat };
   return { date: withSeconds(f.scheduled as string) };
+}
+
+/** The recurrence text of a new task: it goes in an update of its own after the add, so a refused text cannot take the add with it. */
+export const firstDueArg = (f: TaskFields): Record<string, unknown> => ({ string: f.repeat });
+
+/** The recurrence text is new to Todoist: it goes alone, and the date waits for the run after. */
+const firstRecurrence = (f: TaskFields, r: RemoteTask | null): boolean => f.repeat !== null && f.repeat !== (r?.fields.repeat ?? null);
+
+/** The date the block holds that a text-only due would let Todoist move: false when nothing is owed. */
+export function dateOwed(f: TaskFields, r: RemoteTask | null): boolean {
+  return firstRecurrence(f, r) && f.scheduled !== null && (!r || !r.isRecurring || f.scheduled !== r.fields.scheduled);
 }
 
 /**
@@ -121,7 +129,7 @@ function labelsArg(f: TaskFields, doingLabel: string): string[] {
 }
 
 /**
- * Args for item_add (prev null: every key, `due` only when set) or item_update
+ * Args for item_add (prev null: every key, `due` only when set and with no recurrence text: see `firstDueArg`) or item_update
  * (only keys that differ from prev). TODO/DOING <-> DONE is item_close/item_uncomplete,
  * not expressed here: state only decides the doing label. `remote`: the task as Todoist holds it, for
  * the due of one that already recurs.
@@ -138,10 +146,15 @@ export function contentArgs(fields: TaskFields, doingLabel: string, prev: TaskFi
     if (due) out.due = due;
   } else {
     const due = dueArg(fields);
-    if (!prev ? due !== null : !same(due, dueArg(prev))) out.due = due;
+    if (!prev ? due !== null && !fields.repeat : !same(due, dueArg(prev))) out.due = due;
   }
   if (!prev || fields.priority !== prev.priority) out.priority = priorityToApi(fields.priority);
   if (!prev || !same(labels, labelsArg(prev, doingLabel))) out.labels = labels;
   if (!prev || fields.deadline !== prev.deadline) out.deadline = deadline;
   return out;
+}
+
+/** Todoist sends 6 fractional digits; ISO 8601 parsing only promises 3, so cut to milliseconds. */
+export function parseTime(iso: string): number {
+  return Date.parse(iso.replace(/(\.\d{3})\d+/, "$1"));
 }

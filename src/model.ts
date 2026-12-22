@@ -96,6 +96,8 @@ export interface SnapshotEntry {
   fields: TaskFields;
   placement: Placement;
   updatedAt: string;
+  /** The run sent the recurrence text alone: the date the block holds is still to be sent. */
+  dateOwed?: true;
 }
 export type Snapshot = Record<string, SnapshotEntry>; // keyed by Todoist task id
 
@@ -146,6 +148,8 @@ export interface OutboxEntry {
    * out in the same request with no date, so Todoist chose one the plugin has not seen.
    */
   closing?: string | null;
+  /** A push that sent the recurrence text alone: the date the block holds was not sent, and is owed. */
+  dateLater?: true;
 }
 
 export interface TodoistCommand {

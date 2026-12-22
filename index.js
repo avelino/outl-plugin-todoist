@@ -60,6 +60,7 @@
       hex.slice(20, 32)
     ].join("-");
   }
+  var closeUuid = (id, date) => stableUuid(`close:${id}:${date ?? ""}`);
 
   // src/hookpush.ts
   var HOOK_TIMEOUT_MS = 3e3;
@@ -126,7 +127,7 @@
         content: item.content,
         state,
         scheduled: item.due ? scheduledFromDue(item.due.date) : null,
-        deadline: item.deadline?.date ?? null,
+        deadline: item.deadline?.date.slice(0, 10) ?? null,
         repeat: recurring ? item.due?.string ?? null : null,
         priority: priorityFromApi(item.priority),
         labels
@@ -154,10 +155,13 @@
   var withSeconds = (scheduled) => scheduled.includes("T") ? `${scheduled}:00` : scheduled;
   function dueArg(f) {
     if (!f.scheduled && !f.repeat) return null;
-    if (f.repeat) {
-      return f.scheduled ? { string: f.repeat, date: withSeconds(f.scheduled), is_recurring: true } : { string: f.repeat };
-    }
+    if (f.repeat) return { string: f.repeat };
     return { date: withSeconds(f.scheduled) };
+  }
+  var firstDueArg = (f) => ({ string: f.repeat });
+  var firstRecurrence = (f, r) => f.repeat !== null && f.repeat !== (r?.fields.repeat ?? null);
+  function dateOwed(f, r) {
+    return firstRecurrence(f, r) && f.scheduled !== null && (!r || !r.isRecurring || f.scheduled !== r.fields.scheduled);
   }
   function recurringDueArg(f, prev, r) {
     if (!f.repeat) return void 0;
@@ -182,16 +186,26 @@
       if (due) out.due = due;
     } else {
       const due = dueArg(fields);
-      if (!prev ? due !== null : !same(due, dueArg(prev))) out.due = due;
+      if (!prev ? due !== null && !fields.repeat : !same(due, dueArg(prev))) out.due = due;
     }
     if (!prev || fields.priority !== prev.priority) out.priority = priorityToApi(fields.priority);
     if (!prev || !same(labels, labelsArg(prev, doingLabel))) out.labels = labels;
     if (!prev || fields.deadline !== prev.deadline) out.deadline = deadline;
     return out;
   }
+  function parseTime(iso) {
+    return Date.parse(iso.replace(/(\.\d{3})\d+/, "$1"));
+  }
 
   // src/todoist/state.ts
   var emptyRemote = () => ({ projects: {}, sections: {}, tasks: {} });
+  function newerThan(updatedAt, cached) {
+    if (!cached) return true;
+    const a = parseTime(updatedAt ?? "");
+    const b = parseTime(cached.updatedAt);
+    if (Number.isNaN(a) || Number.isNaN(b)) return !cached.isDeleted;
+    return a > b || a === b && !cached.isDeleted;
+  }
   function foldSync(prev, res, doingLabel) {
     const next = res.fullSync ? emptyRemote() : { projects: { ...prev.projects }, sections: { ...prev.sections }, tasks: { ...prev.tasks } };
     if (res.fullSync) {
@@ -199,7 +213,11 @@
     }
     for (const p of res.projects) next.projects[p.id] = remoteProjectFromJson(p);
     for (const s of res.sections) next.sections[s.id] = remoteSectionFromJson(s);
-    for (const i of res.items) next.tasks[i.id] = remoteTaskFromItem(i, doingLabel);
+    for (const i of res.items) {
+      const cached = res.fullSync ? prev.tasks[i.id] : void 0;
+      if (res.fullSync && !newerThan(i.updated_at, cached)) next.tasks[i.id] = cached;
+      else next.tasks[i.id] = remoteTaskFromItem(i, doingLabel);
+    }
     return next;
   }
 
@@ -309,7 +327,7 @@
 
   // src/hook.ts
   var OPS = /* @__PURE__ */ new Set(["Edit", "SetProp", "Move"]);
-  var cmd = (type, id, args = {}) => ({ type, uuid: stableUuid(`hook:${Date.now()}:${type}:${id}`), args: { id, ...args } });
+  var cmd = (type, id, args = {}, uuid) => ({ type, uuid: uuid ?? stableUuid(`hook:${Date.now()}:${type}:${id}`), args: { id, ...args } });
   async function send(ctx, token, id, commands) {
     if (commands.length === 0) return true;
     const res = await syncWrite(ctx, token, commands, HOOK_TIMEOUT_MS);
@@ -341,11 +359,12 @@
     const closing = next.state === "DONE" && (prev.state !== "DONE" || recurring);
     const known = recurring && closing ? await recurringOccurrence(ctx, token, id, prev, unseen, doingLabel) : null;
     if (recurring && closing && !known) return false;
-    if (known) await onClosing(remoteTaskFromItem(known, doingLabel).fields.scheduled);
+    const date = known ? remoteTaskFromItem(known, doingLabel).fields.scheduled : null;
+    if (known) await onClosing(date);
     if (!recurring && prev.state === "DONE" && next.state !== "DONE" && !await send(ctx, token, id, [cmd("item_uncomplete", id)])) return false;
     const labels = await labelCommands(ctx, token, id, prev, next, doingLabel, known);
     if (!labels) return false;
-    return send(ctx, token, id, [...labels, ...closing ? [cmd("item_close", id)] : []]);
+    return send(ctx, token, id, [...labels, ...closing ? [cmd("item_close", id, {}, known ? closeUuid(id, date) : void 0)] : []]);
   }
   async function handleOp(ctx, op) {
     if (!OPS.has(op.kind)) return;
@@ -442,6 +461,7 @@
     const date = m[1] ?? m[2];
     return m[3] ? `${date}T${m[3]}` : date;
   }
+  var dateOnly = (v) => v === null ? null : v.slice(0, 10);
   function formatDate(value) {
     if (!value) return null;
     const [date, time] = value.split("T");
@@ -462,7 +482,7 @@
       content: text.trim(),
       state: todo,
       scheduled: parseDate(props.scheduled),
-      deadline: parseDate(props.deadline),
+      deadline: dateOnly(parseDate(props.deadline)),
       repeat: repeat === "" ? null : repeat,
       priority: parsePriority(props.priority),
       labels: parseLabels(props.labels, doingLabel)
@@ -586,7 +606,7 @@
   function mergeTask(input) {
     const { base, local, remote, direction } = input;
     const conflicts = [];
-    const remoteMs = Date.parse(remote.updatedAt);
+    const remoteMs = parseTime(remote.updatedAt);
     const outlNewer = input.localEditedAt !== null && input.localEditedAt > remoteMs;
     let completionNotSent = false;
     function recurringDone(r) {
@@ -668,7 +688,8 @@
       else fields.scheduled = closing;
     }
     const placement = e.placement && !hasTemp(e.placement) && samePlacement(e.placement, r.placement) ? e.placement : entry.placement;
-    snapshot[e.id] = { ...entry, fields, placement };
+    const owed = e.dateLater && r.isRecurring && norm("repeat", r.fields.repeat) === norm("repeat", e.fields.repeat) ? { dateOwed: true } : {};
+    snapshot[e.id] = { ...entry, fields, placement, ...owed };
   }
   var sameSentFields = (sent, r) => norm("priority", sent.priority) === norm("priority", r.priority) && norm("labels", sent.labels) === norm("labels", r.labels);
   function candidates(e, snapshot, remote, linked, taken) {
@@ -692,7 +713,9 @@
         continue;
       }
       taken.add(r.id);
-      snapshot[r.id] = { blockId: e.blockId, fields: e.fields, placement: resolved(e.placement, r.placement), updatedAt: r.updatedAt };
+      const sent = e.fields;
+      const fields = sent.repeat !== null ? { ...sent, scheduled: r.fields.scheduled, repeat: r.fields.repeat } : sent;
+      snapshot[r.id] = { blockId: e.blockId, fields, placement: resolved(e.placement, r.placement), updatedAt: r.updatedAt };
     }
     return { snapshot, unmatched };
   }
@@ -824,11 +847,12 @@
       newPages: /* @__PURE__ */ new Map(),
       sectionRef: /* @__PURE__ */ new Map(),
       sectionBlock: /* @__PURE__ */ new Map(),
-      newSections: /* @__PURE__ */ new Map()
+      newSections: /* @__PURE__ */ new Map(),
+      owed: /* @__PURE__ */ new Set()
     };
   }
-  function emit2(c, type, owner, args, tag = "") {
-    const uuid = stableUuid(`${c.input.runId}:${type}:${owner}${tag}`);
+  function emit2(c, type, owner, args, tag = "", fixedUuid) {
+    const uuid = fixedUuid ?? stableUuid(`${c.input.runId}:${type}:${owner}${tag}`);
     c.rest.push({ type, uuid, args });
     c.plan.commandOwners[uuid] = owner;
     return uuid;
@@ -1086,25 +1110,29 @@
       if (f.state === "TODO" && args.labels === void 0) args.labels = f.labels;
     }
     if (Object.keys(args).length > 0) emit2(c, "item_update", id, { id, ...args });
-    if (due !== void 0) emit2(c, "item_update", id, { id, due }, ":due");
-    let closeUuid = null;
+    if (due !== void 0) {
+      emit2(c, "item_update", id, { id, due }, ":due");
+      if (dateOwed(f, r)) c.owed.add(id);
+    }
+    let closed = null;
     if (closing) {
-      closeUuid = emit2(c, "item_close", id, { id });
+      closed = emit2(c, "item_close", id, { id }, "", r.isRecurring ? closeUuid(id, r.fields.scheduled) : void 0);
       c.plan.counts.closed++;
     }
     if (m.pushPlacement) {
       const p = m.merged.placement;
       emit2(c, "item_move", id, { id, ...p.parentId ? { parent_id: p.parentId } : p.sectionId ? { section_id: p.sectionId } : { project_id: p.projectId } });
     }
-    return closing && r.isRecurring ? closeUuid : null;
+    return closing && r.isRecurring ? closed : null;
   }
   function recordPush(c, id, blockId, m, r) {
     if (m.pushFields.length === 0 && !m.pushPlacement) return;
     const sent = {};
-    for (const k of m.pushFields) sent[k] = m.merged.fields[k];
+    const owed = c.owed.has(id);
+    for (const k of m.pushFields) if (!(owed && k === "scheduled")) sent[k] = m.merged.fields[k];
     const recurs = r.isRecurring || m.merged.fields.repeat !== null;
     const closing = sent.state === "DONE" && recurs ? { closing: m.merged.fields.scheduled } : {};
-    c.plan.outbox.push({ kind: "push", id, blockId, fields: sent, placement: m.pushPlacement ? m.merged.placement : null, ...closing });
+    c.plan.outbox.push({ kind: "push", id, blockId, fields: sent, placement: m.pushPlacement ? m.merged.placement : null, ...closing, ...owed ? { dateLater: true } : {} });
   }
   function moveTarget(c, p) {
     if (p.parentId) {
@@ -1118,13 +1146,13 @@
     const slug = c.projectSlug.get(p.projectId);
     return slug && !c.newPages.has(slug) ? { toPage: slug } : null;
   }
-  function pullTask(c, t, m, closeUuid, pend) {
+  function pullTask(c, t, m, closed, pend) {
     const f = m.merged.fields;
     const pullContent = m.pullFields.includes("content");
-    const pullState = m.pullFields.includes("state") || closeUuid !== null;
+    const pullState = m.pullFields.includes("state") || closed !== null;
     if (pullContent || pullState) {
-      const state = closeUuid !== null ? "TODO" : f.state;
-      const ifFailed = closeUuid !== null ? { ifFailed: { uuid: closeUuid, text: blockText(f.state, f.content) } } : {};
+      const state = closed !== null ? "TODO" : f.state;
+      const ifFailed = closed !== null ? { ifFailed: { uuid: closed, text: blockText(f.state, f.content) } } : {};
       c.plan.intents.push({ kind: "edit", blockId: t.blockId, text: blockText(state, f.content), ...ifFailed });
       if (pullContent) pend.fields.content = f.content;
       if (pullState) pend.fields.state = state;
@@ -1142,13 +1170,14 @@
     pend.move = target;
     return true;
   }
+  var owedBase = (e, r) => !e ? null : e.dateOwed && r.isRecurring ? { ...e, fields: { ...e.fields, scheduled: r.fields.scheduled } } : e;
   function mergeLinked(c) {
     const { remote, snapshot, localEdits, config } = c.input;
     const out = [];
     for (const [id, t] of c.links) {
       const r = remote.tasks[id];
       if (!r || r.isDeleted || !c.pageProject.has(t.pageSlug)) continue;
-      const base = snapshot[id] ?? null;
+      const base = owedBase(snapshot[id], r);
       const local = { fields: t.fields, placement: localPlacement(c, t) };
       const m = mergeTask({
         todoistId: id,
@@ -1215,22 +1244,24 @@
   function applyLinked(c, x) {
     const { id, t, r, base, local, m } = x;
     const before = c.rest.length + c.plan.intents.length;
-    const closeUuid = pushTask(c, id, m, r);
+    const closed = pushTask(c, id, m, r);
     recordPush(c, id, t.blockId, m, r);
-    const reset = closeUuid !== null;
+    const reset = closed !== null;
     const counted = base && r.isRecurring && local.fields.state === "DONE" && m.merged.fields.state !== "DONE";
     const dated = base && reset && base.fields.scheduled === null ? { ...base, fields: { ...base.fields, scheduled: r.fields.scheduled } } : base;
     const prev = counted ? { ...base, fields: { ...base.fields, state: "DONE" } } : dated;
     const pend = { id, blockId: t.blockId, prev, link: c.adopted.has(id), fields: {}, move: null };
-    const placed = pullTask(c, t, m, closeUuid, pend);
+    const placed = pullTask(c, t, m, closed, pend);
     if (pend.link || pend.move || Object.keys(pend.fields).length > 0) c.plan.pending.push(pend);
     if (c.rest.length + c.plan.intents.length > before) c.plan.counts.updated++;
-    const fields = reset ? { ...m.merged.fields, state: "TODO" } : m.merged.fields;
+    const owed = c.owed.has(id);
+    const fields = { ...m.merged.fields, ...reset ? { state: "TODO" } : {}, ...owed ? { scheduled: r.fields.scheduled } : {} };
     c.plan.snapshot[id] = {
       blockId: t.blockId,
       fields,
       placement: placed ? m.merged.placement : base?.placement ?? local.placement,
-      updatedAt: r.updatedAt
+      updatedAt: r.updatedAt,
+      ...owed ? { dateOwed: true } : {}
     };
   }
   function linkedTasks(c) {
@@ -1302,11 +1333,13 @@
       c.creates.push({ type: "item_add", uuid, temp_id: temp, args });
       c.plan.commandOwners[uuid] = temp;
       c.plan.intents.push({ kind: "setPropFromTemp", blockId: t.blockId, key: "todoist-id", tempId: temp });
+      if (t.fields.repeat) emit2(c, "item_update", temp, { id: temp, due: firstDueArg(t.fields) }, ":due");
       if (t.fields.state === "DONE") {
         emit2(c, "item_close", temp, { id: temp });
         c.plan.counts.closed++;
       }
-      c.plan.snapshot[temp] = { blockId: t.blockId, fields: t.fields, placement: pl, updatedAt: "" };
+      const owed = t.fields.repeat !== null && t.fields.scheduled !== null;
+      c.plan.snapshot[temp] = { blockId: t.blockId, fields: owed ? { ...t.fields, scheduled: null } : t.fields, placement: pl, updatedAt: "", ...owed ? { dateOwed: true } : {} };
       c.plan.pending.push({ id: temp, blockId: t.blockId, prev: null, link: true, fields: {}, move: null });
       c.plan.outbox.push({ kind: "add", id: temp, blockId: t.blockId, fields: t.fields, placement: pl });
       c.plan.counts.created++;
@@ -1483,7 +1516,7 @@
       for (const e of [old[owner], plan.snapshot[owner]]) if (e?.blockId) revertedBlocks.add(e.blockId);
       if (old[owner]) next[owner] = takeBack(old[owner], plan.snapshot[owner], plan.outbox.find((e) => e.kind === "push" && e.id === owner), types);
       else if (types.has("item_add")) delete next[owner];
-      else if (next[owner]) next[owner] = { ...next[owner], fields: { ...next[owner].fields, state: "TODO" } };
+      else if (next[owner]) next[owner] = afterAdd(next[owner], types);
     }
     for (const [temp, id] of Object.entries(tempIds)) {
       if (!next[temp]) continue;
@@ -1498,6 +1531,17 @@
       else next[id] = { ...e, placement };
     }
     return { snapshot: next, revertedBlocks };
+  }
+  function afterAdd(e, types) {
+    const fields = { ...e.fields };
+    if (types.has("item_close")) fields.state = "TODO";
+    if (types.has(DUE_UPDATE)) {
+      fields.scheduled = null;
+      fields.repeat = null;
+    }
+    const out = { ...e, fields };
+    if (types.has(DUE_UPDATE)) delete out.dateOwed;
+    return out;
   }
   var DUE_UPDATE = "item_update:due";
   var PUSH_TYPES = /* @__PURE__ */ new Set(["item_update", DUE_UPDATE, "item_move", "item_close", "item_uncomplete"]);
@@ -1518,7 +1562,9 @@
       if (all || carries(types, k, old.fields.state, sent.fields.state)) fields[k] = old.fields[k];
     }
     const placement = sent.placement && (all || types.has("item_move")) ? old.placement : planned.placement;
-    return { ...planned, fields, placement };
+    const { dateOwed: _planned, ...rest } = planned;
+    const marker = types.has(DUE_UPDATE) ? old.dateOwed ? { dateOwed: true } : {} : planned.dateOwed ? { dateOwed: true } : {};
+    return { ...rest, fields, placement, ...marker };
   }
   function realPlacement(p, tempIds) {
     const real = (id) => id === null ? null : tempIds[id] ?? id;

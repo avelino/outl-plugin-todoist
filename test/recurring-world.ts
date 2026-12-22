@@ -23,6 +23,7 @@ export class Todoist {
   item: Record<string, any>;
   extra: Record<string, Record<string, any>> = {};
   everyBang = false;
+  reanchorTo: string | null = null;
   constructor(date = "2026-12-21", opts: { string?: string; lang?: string; tz?: string | null } = {}) {
     this.item = { id: "I1", content: "regar", project_id: "P1", checked: false, labels: [], updated_at: "2026-01-01T00:00:00Z", due: { date, is_recurring: true, string: opts.string ?? "every day", lang: opts.lang ?? "en", timezone: opts.tz ?? null } };
   }
@@ -49,7 +50,7 @@ export class Todoist {
         if (due === null) it.due = null;
         else if (due.string && !due.date) {
           if (due.string === "bananas") return { error: "invalid_due" };
-          it.due = { date: before?.date ?? "2026-12-22", string: due.string, is_recurring: true, lang: due.lang ?? before?.lang ?? "en", timezone: due.timezone ?? null }; // re-anchored by todoist; keep date
+          it.due = { date: this.reanchorTo ?? before?.date ?? "2026-12-22", string: due.string, is_recurring: true, lang: due.lang ?? before?.lang ?? "en", timezone: due.timezone ?? null }; // re-anchored by todoist; keep date
         } else if (due.date && !due.string) it.due = { date: due.date, string: due.date, is_recurring: false, lang: before?.lang ?? "en", timezone: null };
         else it.due = { date: due.date, string: due.string, is_recurring: due.is_recurring === true, lang: due.lang ?? "en", timezone: due.timezone ?? null };
         if (before?.is_recurring && !it.due?.is_recurring) this.endedBy.push(JSON.stringify(due));

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { Block, FetchOptions, LogOp } from "@outl/plugin-sdk";
 import { handleOp } from "../src/hook";
+import { closeUuid } from "../src/hash";
 import type { Snapshot } from "../src/model";
 import { fields } from "./fixtures";
 import { fakeCtx, type FakeCtx, type ScriptedResponse } from "./fake-ctx";
@@ -217,5 +218,18 @@ describe("handleOp on a recurring task", () => {
     await handleOp(ctx, edit({ todo: "TODO" }));
     expect(sent(ctx).flat().map((c) => c.type)).not.toContain("item_uncomplete");
   });
-});
 
+  const closeUuids = async () => {
+    const ctx = mk(block(), { snapshot: recurring(), net: [getDue("2026-03-04"), ok] });
+    await handleOp(ctx, edit());
+    return ctx.requests.filter((r) => r.url === SYNC).flatMap((r) => JSON.parse(decodeURIComponent(/commands=([^&]*)/.exec(r.opts.body ?? "")?.[1] ?? "[]")) as { type: string; uuid: string }[]).filter((c) => c.type === "item_close").map((c) => c.uuid);
+  };
+
+  test("the hook's close uses the occurrence uuid, whenever it runs", async () => {
+    const first = await closeUuids();
+    await new Promise((r) => setTimeout(r, 5));
+    const second = await closeUuids();
+    expect(first).toEqual([closeUuid("T1", "2026-03-04")]);
+    expect(second).toEqual(first);
+  });
+});

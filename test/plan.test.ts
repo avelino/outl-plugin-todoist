@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { stableUuid } from "../src/hash";
+import { closeUuid, stableUuid } from "../src/hash";
 import { planSync, projectPath, projectTitle, slugOf } from "../src/plan";
 import { fields, input, page, rproject, rsection, rtask, section, snap, task } from "./fixtures";
 
@@ -251,6 +251,40 @@ describe("planSync", () => {
     expect(types(plan)).toEqual(["item_add", "item_close"]);
     expect(plan.commands[1].args).toEqual({ id: temp });
     expect(plan.commandOwners[plan.commands[1].uuid]).toBe(temp);
+  });
+
+  describe("a new block with a repeat", () => {
+    const temp = stableUuid("item:b1");
+    test("is added without a due, the due follows on the temp id", () => {
+      const plan = planSync(input({ tasks: [task({ fields: { repeat: "every day" } })] }));
+      expect(types(plan)).toEqual(["item_add", "item_update"]);
+      expect("due" in plan.commands[0].args).toBe(false);
+      expect(plan.commands[1].args).toEqual({ id: temp, due: { string: "every day" } });
+      expect(plan.commandOwners[plan.commands[0].uuid]).toBe(temp);
+      expect(plan.commandOwners[plan.commands[1].uuid]).toBe(temp);
+      expect(plan.snapshot[temp].dateOwed).toBeUndefined();
+    });
+
+    test("with a date too, the date is owed", () => {
+      const plan = planSync(input({ tasks: [task({ fields: { repeat: "every day", scheduled: "2026-12-25" } })] }));
+      expect(types(plan)).toEqual(["item_add", "item_update"]);
+      expect(JSON.stringify(plan.commands.map((c) => c.args))).not.toContain("2026-12-25");
+      expect(plan.snapshot[temp].fields.scheduled).toBeNull();
+      expect(plan.snapshot[temp].fields.repeat).toBe("every day");
+      expect(plan.snapshot[temp].dateOwed).toBe(true);
+      expect(plan.outbox.find((e) => e.kind === "add")?.fields).toMatchObject({ scheduled: "2026-12-25", repeat: "every day" });
+    });
+
+    test("a date alone stays in the add", () => {
+      const plan = planSync(input({ tasks: [task({ fields: { scheduled: "2026-12-25" } })] }));
+      expect(types(plan)).toEqual(["item_add"]);
+      expect(plan.commands[0].args.due).toEqual({ date: "2026-12-25" });
+    });
+
+    test("a DONE block: add, due, close in that order", () => {
+      const plan = planSync(input({ tasks: [task({ fields: { repeat: "every day", state: "DONE" } })] }));
+      expect(types(plan)).toEqual(["item_add", "item_update", "item_close"]);
+    });
   });
 
   test("new local page becomes a project and its tasks reference the temp id", () => {
@@ -754,3 +788,96 @@ describe("placements that would close a cycle", () => {
   });
 });
 
+
+describe("close uuid", () => {
+  const closeOf = (o: { runId: string; date: string; recurring: boolean }) => {
+    const f = { content: "regar", scheduled: o.date };
+    const plan = planSync({
+      ...input({
+        tasks: [task({ todoistId: "t1", fields: { ...f, state: "DONE" } })],
+        rtasks: [rtask({ isRecurring: o.recurring, fields: f })],
+        snapshot: { t1: snap({ fields: f }) },
+      }),
+      runId: o.runId,
+    });
+    return plan.commands.find((c) => c.type === "item_close")!.uuid;
+  };
+
+  test("a recurring close has the same uuid in two runs, another date another uuid", () => {
+    const a = closeOf({ runId: "run1", date: "2026-12-21", recurring: true });
+    expect(closeOf({ runId: "run2", date: "2026-12-21", recurring: true })).toBe(a);
+    expect(a).toBe(closeUuid("t1", "2026-12-21"));
+    expect(closeOf({ runId: "run1", date: "2026-12-22", recurring: true })).not.toBe(a);
+  });
+
+  test("a plain task keeps a per-run close uuid", () => {
+    expect(closeOf({ runId: "run1", date: "2026-12-21", recurring: false })).not.toBe(closeOf({ runId: "run2", date: "2026-12-21", recurring: false }));
+  });
+});
+
+describe("repeat and scheduled changed in the same cycle (dateOwed)", () => {
+  const sent = (plan: ReturnType<typeof planSync>) => plan.commands.filter((c) => c.type === "item_update");
+  const rec = (o: { scheduled: string; recurring?: boolean; repeat?: string | null }) =>
+    rtask({ isRecurring: o.recurring ?? true, fields: { content: "regar", repeat: o.repeat === undefined ? "every 2 days" : o.repeat, scheduled: o.scheduled } });
+
+  test("text and date changed together: text alone, the date is owed", () => {
+    const plan = planSync(
+      input({
+        tasks: [task({ todoistId: "t1", fields: { content: "regar", repeat: "every 2 days", scheduled: "2026-12-30" } })],
+        rtasks: [rec({ scheduled: "2026-12-21", repeat: "every day" })],
+        snapshot: { t1: snap({ fields: { content: "regar", repeat: "every day", scheduled: "2026-12-21" } }) },
+      }),
+    );
+    expect(sent(plan)).toHaveLength(1);
+    expect(sent(plan)[0].args).toEqual({ id: "t1", due: { string: "every 2 days" } });
+    expect(plan.snapshot.t1.dateOwed).toBe(true);
+    expect(plan.snapshot.t1.fields.scheduled).toBe("2026-12-21");
+    expect(plan.snapshot.t1.fields.repeat).toBe("every 2 days");
+    expect(plan.intents.some((i) => i.kind === "setProp" && i.key === "scheduled")).toBe(false);
+    const entry = plan.outbox.find((e) => e.kind === "push");
+    expect(entry?.fields).toEqual({ repeat: "every 2 days" });
+    expect(entry?.dateLater).toBe(true);
+  });
+
+  const owedRun = (o: { remoteDate: string; recurring?: boolean }) =>
+    planSync(
+      input({
+        tasks: [task({ todoistId: "t1", fields: { content: "regar", repeat: "every 2 days", scheduled: "2026-12-30" } })],
+        rtasks: [rec({ scheduled: o.remoteDate, recurring: o.recurring })],
+        snapshot: { t1: snap({ dateOwed: true, fields: { content: "regar", repeat: "every 2 days", scheduled: "2026-12-21" } }) },
+      }),
+    );
+
+  test("the run after sends the owed date", () => {
+    const plan = owedRun({ remoteDate: "2026-12-23" });
+    expect(sent(plan)).toHaveLength(1);
+    expect(sent(plan)[0].args.due).toEqual({ string: "every 2 days", date: "2026-12-30", is_recurring: true });
+    expect(plan.intents).toEqual([]);
+    expect(plan.conflicts).toEqual([]);
+    expect(plan.snapshot.t1.dateOwed).toBeUndefined();
+  });
+
+  test("Todoist honored the date: nothing to send, the marker drops", () => {
+    const plan = owedRun({ remoteDate: "2026-12-30" });
+    expect(plan.commands).toEqual([]);
+    expect(plan.intents).toEqual([]);
+    expect(plan.snapshot.t1.dateOwed).toBeUndefined();
+  });
+
+  test("a marker on a task that is not recurring is ignored", () => {
+    const plan = owedRun({ remoteDate: "2026-12-23", recurring: false });
+    expect(plan.snapshot.t1.dateOwed).toBeUndefined();
+  });
+
+  test("a one-off task with a date that gains a repeat", () => {
+    const plan = planSync(
+      input({
+        tasks: [task({ todoistId: "t1", fields: { content: "regar", repeat: "every day", scheduled: "2026-12-21" } })],
+        rtasks: [rec({ scheduled: "2026-12-21", recurring: false, repeat: null })],
+        snapshot: { t1: snap({ fields: { content: "regar", scheduled: "2026-12-21" } }) },
+      }),
+    );
+    expect(sent(plan)[0].args.due).toEqual({ string: "every day" });
+    expect(plan.snapshot.t1.dateOwed).toBe(true);
+  });
+});

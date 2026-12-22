@@ -22,6 +22,12 @@ describe("fieldsFromBlock", () => {
     });
   });
 
+  test("a deadline with a time is the date", () => {
+    const f = fieldsFromBlock("x", "TODO", { deadline: "[[2026-12-25]] 10:00", scheduled: "[[2026-12-25]] 10:00" }, "doing");
+    expect(f.deadline).toBe("2026-12-25");
+    expect(f.scheduled).toBe("2026-12-25T10:00");
+  });
+
   test("defaults when props are missing", () => {
     expect(fieldsFromBlock("x", "TODO", {}, "doing")).toMatchObject({
       scheduled: null,

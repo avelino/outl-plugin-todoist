@@ -1,6 +1,6 @@
 import type { LogOp, PluginContext } from "@outl/plugin-sdk";
 import { readConfig } from "./config";
-import { stableUuid } from "./hash";
+import { closeUuid, stableUuid } from "./hash";
 import type { Snapshot, TaskFields, TodoistCommand } from "./model";
 import { HOOK_TIMEOUT_MS, idled, recordHookPush, withClosing, withoutSettled, type HookPushes } from "./hookpush";
 import { loadStore } from "./store";
@@ -9,7 +9,7 @@ import { remoteTaskFromItem, type TodoistItem } from "./todoist/fields";
 
 const OPS = new Set(["Edit", "SetProp", "Move"]);
 
-const cmd = (type: string, id: string, args: Record<string, unknown> = {}): TodoistCommand => ({ type, uuid: stableUuid(`hook:${Date.now()}:${type}:${id}`), args: { id, ...args } });
+const cmd = (type: string, id: string, args: Record<string, unknown> = {}, uuid?: string): TodoistCommand => ({ type, uuid: uuid ?? stableUuid(`hook:${Date.now()}:${type}:${id}`), args: { id, ...args } });
 
 async function send(ctx: PluginContext, token: string, id: string, commands: TodoistCommand[]): Promise<boolean> {
   if (commands.length === 0) return true;
@@ -61,12 +61,13 @@ async function pushStatus(ctx: PluginContext, token: string, id: string, prev: T
   const closing = next.state === "DONE" && (prev.state !== "DONE" || recurring);
   const known = recurring && closing ? await recurringOccurrence(ctx, token, id, prev, unseen, doingLabel) : null;
   if (recurring && closing && !known) return false;
-  if (known) await onClosing(remoteTaskFromItem(known, doingLabel).fields.scheduled);
+  const date = known ? remoteTaskFromItem(known, doingLabel).fields.scheduled : null;
+  if (known) await onClosing(date);
   // A completed task may not be readable: reopen it first, then read what labels it holds.
   if (!recurring && prev.state === "DONE" && next.state !== "DONE" && !(await send(ctx, token, id, [cmd("item_uncomplete", id)]))) return false;
   const labels = await labelCommands(ctx, token, id, prev, next, doingLabel, known);
   if (!labels) return false;
-  return send(ctx, token, id, [...labels, ...(closing ? [cmd("item_close", id)] : [])]);
+  return send(ctx, token, id, [...labels, ...(closing ? [cmd("item_close", id, {}, known ? closeUuid(id, date) : undefined)] : [])]);
 }
 
 /**

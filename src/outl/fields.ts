@@ -9,6 +9,9 @@ function parseDate(raw: string | undefined): string | null {
   return m[3] ? `${date}T${m[3]}` : date;
 }
 
+/** Todoist keeps a deadline as a date: a typed time is not part of it. */
+const dateOnly = (v: string | null): string | null => (v === null ? null : v.slice(0, 10));
+
 function formatDate(value: string | null): string | null {
   if (!value) return null;
   const [date, time] = value.split("T");
@@ -40,7 +43,7 @@ export function fieldsFromBlock(
     content: text.trim(),
     state: todo,
     scheduled: parseDate(props.scheduled),
-    deadline: parseDate(props.deadline),
+    deadline: dateOnly(parseDate(props.deadline)),
     repeat: repeat === "" ? null : repeat,
     priority: parsePriority(props.priority),
     labels: parseLabels(props.labels, doingLabel),

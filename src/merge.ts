@@ -1,4 +1,5 @@
 import type { Conflict, Direction, Placement, State, TaskFields } from "./model";
+import { parseTime } from "./todoist/fields";
 
 type Side = { fields: TaskFields; placement: Placement };
 
@@ -60,7 +61,7 @@ export function norm(field: string, v: unknown): string {
 export function mergeTask(input: MergeInput): MergeResult {
   const { base, local, remote, direction } = input;
   const conflicts: Conflict[] = [];
-  const remoteMs = Date.parse(remote.updatedAt);
+  const remoteMs = parseTime(remote.updatedAt);
   const outlNewer = input.localEditedAt !== null && input.localEditedAt > remoteMs;
 
   let completionNotSent = false;

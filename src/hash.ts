@@ -24,3 +24,9 @@ export function stableUuid(input: string): string {
     hex.slice(20, 32),
   ].join("-");
 }
+
+/**
+ * Uuid of the close of one occurrence of a recurring task. Todoist answers a resent uuid with "ok"
+ * and does not advance again, so a retry, the hook and a second device closing the same date agree.
+ */
+export const closeUuid = (id: string, date: string | null): string => stableUuid(`close:${id}:${date ?? ""}`);

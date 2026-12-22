@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { TaskFields } from "../src/model";
 import { rtask } from "./fixtures";
-import { contentArgs, remoteProjectFromJson, remoteSectionFromJson, remoteTaskFromItem, type TodoistItem } from "../src/todoist/fields";
+import { contentArgs, dateOwed, firstDueArg, parseTime, remoteProjectFromJson, remoteSectionFromJson, remoteTaskFromItem, type TodoistItem } from "../src/todoist/fields";
 
 const item: TodoistItem = {
   id: "6X",
@@ -23,6 +23,11 @@ const localMinute = (d: Date) =>
   `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 
 describe("remoteTaskFromItem", () => {
+  test("a deadline with a time reads as a date", () => {
+    const t = remoteTaskFromItem({ ...item, deadline: { date: "2026-12-25T10:00:00" } }, "doing");
+    expect(t.fields.deadline).toBe("2026-12-25");
+  });
+
   test("maps an open item", () => {
     const t = remoteTaskFromItem(item, "doing");
     expect(t.id).toBe("6X");
@@ -134,13 +139,16 @@ describe("contentArgs", () => {
     expect(contentArgs(fields, "doing", fields)).toEqual({});
   });
 
+  test("add args with a date and no repeat carry the date", () => {
+    expect(contentArgs({ ...fields, scheduled: "2026-12-20" }, "doing", null).due).toEqual({ date: "2026-12-20" });
+    expect(firstDueArg({ ...fields, repeat: "every day" })).toEqual({ string: "every day" });
+  });
+
   test("due with repeat", () => {
     const next = { ...fields, repeat: "every saturday", scheduled: "2026-12-20" };
-    expect(contentArgs(next, "doing", null).due).toEqual({ string: "every saturday", date: "2026-12-20", is_recurring: true });
+    expect("due" in contentArgs(next, "doing", null)).toBe(false); // an add never carries the text: it goes in an update of its own
     const prev = { ...next };
-    expect(contentArgs({ ...next, repeat: "every sunday" }, "doing", prev)).toEqual({
-      due: { string: "every sunday", date: "2026-12-20", is_recurring: true },
-    });
+    expect(contentArgs({ ...next, repeat: "every sunday" }, "doing", prev)).toEqual({ due: { string: "every sunday" } });
     expect(contentArgs({ ...next, repeat: null, scheduled: null }, "doing", prev)).toEqual({ due: null });
   });
 
@@ -195,9 +203,34 @@ describe("contentArgs on a recurring task", () => {
     expect(contentArgs({ ...plain.fields, scheduled: "2026-12-21" }, "doing", plain.fields, plain).due).toEqual({ string: "every day", date: "2026-12-21", is_recurring: true });
   });
 
-  test("a task that is not recurring yet becomes one with text and date; removing the date clears the due", () => {
+  test("a task that is not recurring yet gets the text alone; removing the date clears the due", () => {
     const plain = rtask({ fields: { scheduled: "2026-12-20" } });
-    expect(contentArgs({ ...plain.fields, repeat: "every day" }, "doing", plain.fields, plain).due).toEqual({ string: "every day", date: "2026-12-20", is_recurring: true });
+    expect(contentArgs({ ...plain.fields, repeat: "every day" }, "doing", plain.fields, plain).due).toEqual({ string: "every day" });
     expect(contentArgs({ ...plain.fields, scheduled: null }, "doing", plain.fields, plain).due).toBeNull();
+  });
+});
+
+describe("dateOwed", () => {
+  const rec = rtask({ isRecurring: true, fields: { repeat: "every day", scheduled: "2026-12-21" } });
+  const oneOff = rtask({ fields: { scheduled: "2026-12-21" } });
+  test.each([
+    ["recurring remote, text and date changed", { ...rec.fields, repeat: "every 2 days", scheduled: "2026-12-30" }, rec, true],
+    ["recurring remote, text changed only", { ...rec.fields, repeat: "every 2 days" }, rec, false],
+    ["one-off with a date gains a repeat, date unchanged", { ...oneOff.fields, repeat: "every day" }, oneOff, true],
+    ["no repeat", { ...oneOff.fields, scheduled: "2026-12-30" }, oneOff, false],
+    ["add with a repeat and a date", { ...oneOff.fields, repeat: "every day" }, null, true],
+    ["add with a repeat only", { ...oneOff.fields, repeat: "every day", scheduled: null }, null, false],
+  ] as const)("%s", (_n, f, r, want) => {
+    expect(dateOwed(f as TaskFields, r)).toBe(want);
+  });
+});
+
+describe("parseTime", () => {
+  test("cuts Todoist's microseconds to milliseconds", () => {
+    expect(parseTime("2026-12-22T00:14:02.482497Z")).toBe(Date.UTC(2026, 11, 22, 0, 14, 2, 482));
+  });
+  test("leaves a time without fractions alone, and garbage is NaN", () => {
+    expect(parseTime("2026-12-20T12:00:00Z")).toBe(Date.UTC(2026, 11, 20, 12));
+    expect(Number.isNaN(parseTime(""))).toBe(true);
   });
 });

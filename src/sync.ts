@@ -38,7 +38,8 @@ function failure(ctx: PluginContext, e: unknown): SyncSummary {
 /**
  * One read of Todoist, folded into the cached state. A full read lists open items only and hides what
  * was deleted or completed since the last run, so the incremental changes since the stored token are
- * read after it and folded on top: they also cover what changed between the two requests.
+ * read after it and folded on top: they also cover what changed between the two requests. The full read
+ * lags by an unknown age, so `foldSync` keeps a cached task that is newer than the item it lists.
  */
 async function readRemote(ctx: PluginContext, token: string, store: Store, doingLabel: string): Promise<{ remote: RemoteState; syncToken: string; listedOpenOnly: boolean }> {
   // Run 0 with a token is a first run that failed after its read (see `send`): read on from that token.
@@ -83,7 +84,7 @@ function nextSnapshot(plan: SyncPlan, old: Snapshot, failed: Set<string>, tempId
     for (const e of [old[owner], plan.snapshot[owner]]) if (e?.blockId) revertedBlocks.add(e.blockId);
     if (old[owner]) next[owner] = takeBack(old[owner], plan.snapshot[owner], plan.outbox.find((e) => e.kind === "push" && e.id === owner), types);
     else if (types.has("item_add")) delete next[owner];
-    else if (next[owner]) next[owner] = { ...next[owner], fields: { ...next[owner].fields, state: "TODO" } }; // the add landed, its close did not
+    else if (next[owner]) next[owner] = afterAdd(next[owner], types);
   }
   for (const [temp, id] of Object.entries(tempIds)) {
     if (!next[temp]) continue;
@@ -98,6 +99,19 @@ function nextSnapshot(plan: SyncPlan, old: Snapshot, failed: Set<string>, tempId
     else next[id] = { ...e, placement };
   }
   return { snapshot: next, revertedBlocks };
+}
+
+/** The add landed: a failed close leaves the block TODO, a failed due leaves the task with no recurrence (and no owed date), so the next run sends it as an edit. */
+function afterAdd(e: SnapshotEntry, types: Set<string>): SnapshotEntry {
+  const fields = { ...e.fields };
+  if (types.has("item_close")) fields.state = "TODO";
+  if (types.has(DUE_UPDATE)) {
+    fields.scheduled = null;
+    fields.repeat = null;
+  }
+  const out: SnapshotEntry = { ...e, fields };
+  if (types.has(DUE_UPDATE)) delete out.dateOwed;
+  return out;
 }
 
 const DUE_UPDATE = "item_update:due";
@@ -130,7 +144,10 @@ function takeBack(old: SnapshotEntry, planned: SnapshotEntry | undefined, sent: 
     if (all || carries(types, k, old.fields.state, sent.fields.state)) fields[k] = old.fields[k as keyof TaskFields];
   }
   const placement = sent.placement && (all || types.has("item_move")) ? old.placement : planned.placement;
-  return { ...planned, fields: fields as unknown as TaskFields, placement };
+  // A failed first send leaves no date owed; a failed owed date push keeps the marker, so the retry is no conflict.
+  const { dateOwed: _planned, ...rest } = planned;
+  const marker = types.has(DUE_UPDATE) ? (old.dateOwed ? { dateOwed: true as const } : {}) : planned.dateOwed ? { dateOwed: true as const } : {};
+  return { ...rest, fields: fields as unknown as TaskFields, placement, ...marker };
 }
 
 /** A placement saved with the temp ids of this run would never equal what Todoist reports. */
