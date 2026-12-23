@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- esbuild goes to 0.28.2, which clears the dev server advisory GHSA-67mh-4wv8-2f99. The bundle now declares the two `TodoistError` class fields.
+- CI pins actions by commit SHA, runs with a read-only token, a 10 minute timeout and a frozen lockfile, and runs `bun test`.
+
 ## 0.2.1
 
 - A conflict between an outl edit and a Todoist edit of the same field goes to the newer edit again. The plugin's engine (Boa) cannot parse Todoist's `updated_at` (6 fractional digits): it read as NaN, so Todoist won every such conflict. Times are now cut to milliseconds before parsing (`parseTime`), measured in the engine.
